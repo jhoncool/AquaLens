@@ -1,0 +1,310 @@
+import AVFoundation
+import SwiftUI
+import UniformTypeIdentifiers
+
+enum Profile: String, CaseIterable {
+  case shallow = "Снорклинг"
+  case medium = "Фридайвинг"
+  case deep = "Дайвинг"
+  var grade: Grade {
+    switch self {
+    case .shallow: return .snorkel
+    case .medium: return .free
+    case .deep: return .dive
+    }
+  }
+  var symbol: String {
+    switch self {
+    case .shallow: return "sun.max"
+    case .medium: return "water.waves"
+    case .deep: return "arrow.down.to.line"
+    }
+  }
+}
+
+final class StateBox: @unchecked Sendable {
+  private let lock = NSLock()
+  private var value: (Grade, Double) = (.dive, 0.5)
+  func set(_ grade: Grade, _ position: Double) {
+    lock.lock()
+    value = (grade, position)
+    lock.unlock()
+  }
+  func read() -> (Grade, Double) {
+    lock.lock()
+    defer { lock.unlock() }
+    return value
+  }
+}
+@MainActor final class Studio: ObservableObject {
+  let player = AVPlayer()
+  @Published var stage = ""
+  @Published var analyzing = false
+  @Published var suggestion = ""
+  @Published var automatic = UserDefaults.standard.bool(forKey: "autoPi") {
+    didSet { UserDefaults.standard.set(automatic, forKey: "autoPi") }
+  }
+  @Published var previous: (Profile, Grade)?
+  func undoPi() {
+    if let old = previous {
+      profile = old.0
+      grade = old.1
+    }
+    previous = nil
+    suggestion = ""
+  }
+  struct Advice: Decodable {
+    let profile: String, reason: String
+    let amount, warmth, water, contrast, detail, exposure: Double
+  }
+  func analyze() {
+    guard let url, !analyzing, progress == nil else { return }
+    if playing { toggle() }
+    let root = FileManager.default.homeDirectoryForCurrentUser.appendingPathComponent(
+      "Library/Application Support/AquaLens")
+    let job = Process()
+    job.executableURL = root.appendingPathComponent("llm/bin/python")
+    job.currentDirectoryURL = root
+    job.arguments = [
+      Bundle.main.resourceURL!.appendingPathComponent("analyze.py").path, url.path,
+      String(duration),
+    ]
+    let pipe = Pipe()
+    job.standardOutput = pipe
+    job.standardError = FileHandle.nullDevice
+    stage = "Pi и Qwen анализируют кадры…"
+    analyzing = true
+    job.terminationHandler = { [weak self] proc in
+      let data = pipe.fileHandleForReading.readDataToEndOfFile()
+      let advice = try? JSONDecoder().decode(Advice.self, from: data)
+      DispatchQueue.main.async {
+        guard let self else { return }
+        self.analyzing = false
+        guard self.url == url else { return }
+        guard proc.terminationStatus == 0, let d = advice else {
+          self.error =
+            "Pi не вернул настройки. Проверь доступ к видео, установку агента и свободную память. Текущая коррекция сохранена."
+          return
+        }
+        self.previous = (self.profile, self.grade)
+        self.profile = d.profile == "deep" ? .deep : (d.profile == "medium" ? .medium : .shallow)
+        self.grade = Grade(
+          amount: d.amount, warmth: d.warmth, water: d.water, contrast: d.contrast,
+          detail: d.detail, exposure: d.exposure)
+        self.suggestion = d.reason
+        self.viewMode = 1
+      }
+    }
+    do { try job.run() } catch {
+      analyzing = false
+      self.error = error.localizedDescription
+    }
+  }
+  @Published var dropping = false
+  private let box = StateBox()
+  @Published var grade = Grade.dive {
+    didSet {
+      result = nil
+      refresh()
+    }
+  }
+  @Published var profile = Profile.deep
+  @Published var position = 0.50 { didSet { refresh() } }
+  @Published var viewMode = 1 { didSet { refresh() } }
+  @Published var url: URL?
+  @Published var info = ""
+  @Published var aspect = 16.0 / 9
+  @Published var time = 0.0
+  @Published var duration = 0.0
+  @Published var playing = false
+  @Published var progress: Double?
+  @Published var result: URL?
+  @Published var error: String?
+  @Published var muted = false { didSet { player.isMuted = muted } }
+  private var asset: AVAsset?
+  private var observer: Any?
+  private var endToken: Any?
+  private var status: NSKeyValueObservation?
+  private var writer: AVAssetExportSession?
+  private var timer: Timer?
+  private var update: DispatchWorkItem?
+  private var resume = false
+
+  func choose() {
+    guard progress == nil, !analyzing else { return }
+    let panel = NSOpenPanel()
+    panel.allowedContentTypes = [.movie, .mpeg4Movie, .quickTimeMovie]
+    panel.allowsMultipleSelection = true
+    panel.message =
+      "Один ролик откроется в редакторе, несколько — в автомонтаже. Выделяй файлы с ⌘ или ⇧."
+    if panel.runModal() == .OK { openFiles(panel.urls) }
+  }
+  func openFiles(_ files: [URL]) {
+    guard !analyzing, progress == nil, let first = files.first else { return }
+    if files.count == 1 { load(first) } else { prepareMontage(files) }
+  }
+  func receiveDrop(_ providers: [NSItemProvider]) {
+    let group = DispatchGroup()
+    var files = [URL?](repeating: nil, count: providers.count)
+    for (index, provider) in providers.enumerated() {
+      group.enter()
+      provider.loadDataRepresentation(forTypeIdentifier: UTType.fileURL.identifier) { data, _ in
+        let file = data.flatMap { URL(dataRepresentation: $0, relativeTo: nil) }
+        DispatchQueue.main.async {
+          if let file, file.isFileURL { files[index] = file }
+          group.leave()
+        }
+      }
+    }
+    group.notify(queue: .main) { [weak self] in
+      let urls = files.compactMap { $0 }
+      guard urls.count == providers.count else {
+        self?.error =
+          "Не удалось получить все файлы из Finder. Попробуй выбрать их через «Открыть»."
+        return
+      }
+      self?.openFiles(urls)
+    }
+  }
+  func load(_ file: URL) {
+    guard progress == nil, !analyzing else { return }
+    let a = AVURLAsset(url: file)
+    guard a.isPlayable, a.duration.seconds.isFinite, a.duration.seconds > 0,
+      let v = a.tracks(withMediaType: .video).first
+    else {
+      error = "Не удалось открыть ролик. Выбери локальный файл MP4 или MOV."
+      return
+    }
+    guard Engine.shared.kernel != nil else {
+      error = "На этом Mac не удалось запустить фильтр Core Image."
+      return
+    }
+    player.pause()
+    if let observer { player.removeTimeObserver(observer) }
+    if let endToken { NotificationCenter.default.removeObserver(endToken) }
+    status = nil
+    player.replaceCurrentItem(with: nil)
+    previous = nil
+    suggestion = ""
+    asset = a
+    url = file
+    time = 0
+    duration = a.duration.seconds
+    playing = false
+    result = nil
+    let size = v.naturalSize.applying(v.preferredTransform)
+    aspect = abs(size.width / size.height)
+    let fps = String(format: "%.2f", v.nominalFrameRate).replacingOccurrences(of: ".00", with: "")
+    info = "\(Int(abs(size.width))) × \(Int(abs(size.height)))   ·   \(fps) кадр/с"
+    box.set(grade, split)
+    let item = AVPlayerItem(asset: a)
+    item.videoComposition = Engine.shared.composition(a) { [box] in box.read() }
+    status = item.observe(\.status, options: [.new]) { [weak self] it, _ in
+      if it.status == .failed {
+        let message = it.error?.localizedDescription ?? "Не удалось воспроизвести видео"
+        DispatchQueue.main.async { self?.error = message }
+      }
+    }
+    player.replaceCurrentItem(with: item)
+    endToken = NotificationCenter.default.addObserver(
+      forName: .AVPlayerItemDidPlayToEndTime, object: item, queue: .main
+    ) { [weak self] _ in
+      Task { @MainActor in
+        self?.playing = false
+        self?.seek(0)
+      }
+    }
+    observer = player.addPeriodicTimeObserver(
+      forInterval: CMTime(value: 1, timescale: 15), queue: .main
+    ) { [weak self] t in
+      Task { @MainActor in if let self, self.playing, t.seconds.isFinite { self.time = t.seconds } }
+    }
+    if automatic { analyze() }
+  }
+
+  var split: Double { viewMode == 1 ? position : (viewMode == 0 ? 1 : 0) }
+  func refresh() {
+    box.set(grade, split)
+    guard !playing, let item = player.currentItem else { return }
+    update?.cancel()
+    let action = DispatchWorkItem { [weak item] in
+      if let c = item?.videoComposition?.mutableCopy() as? AVMutableVideoComposition {
+        item?.videoComposition = c
+      }
+    }
+    update = action
+    DispatchQueue.main.asyncAfter(deadline: .now() + 0.025, execute: action)
+  }
+  func setProfile(_ p: Profile) {
+    profile = p
+    grade = p.grade
+  }
+  func toggle() {
+    guard url != nil, progress == nil else { return }
+    if playing { player.pause() } else { player.play() }
+    playing.toggle()
+  }
+  func seek(_ t: Double) {
+    time = min(duration, max(0, t))
+    player.seek(
+      to: CMTime(seconds: min(time, max(0, duration - 0.02)), preferredTimescale: 60000),
+      toleranceBefore: .zero, toleranceAfter: .zero)
+  }
+  func dragTime(_ active: Bool) {
+    if active {
+      resume = playing
+      if playing { toggle() }
+    } else if resume {
+      resume = false
+      toggle()
+    }
+  }
+  func cancel() { writer?.cancelExport() }
+  func save() {
+    guard !analyzing, writer == nil, let asset, let url else { return }
+    if playing { toggle() }
+    let panel = NSSavePanel()
+    panel.allowedContentTypes = [.mpeg4Movie]
+    panel.nameFieldStringValue = url.deletingPathExtension().lastPathComponent + "-AquaLens.mp4"
+    panel.title = "Сохранить обработанное видео"
+    guard panel.runModal() == .OK, let target = panel.url else { return }
+    let original = url.resolvingSymlinksInPath().standardizedFileURL
+    let dest = target.resolvingSymlinksInPath().standardizedFileURL
+    let id = try? original.resourceValues(forKeys: [.fileResourceIdentifierKey])
+      .fileResourceIdentifier
+    let other = try? dest.resourceValues(forKeys: [.fileResourceIdentifierKey])
+      .fileResourceIdentifier
+    guard dest != original, id?.isEqual(other) != true else {
+      error = "Выбери другое имя, чтобы сохранить оригинал."
+      return
+    }
+    let tmp = temporaryMovie(target)
+    do {
+      let session = try exportSession(asset, grade, tmp)
+      progress = 0
+      result = nil
+      writer = session
+      timer = Timer.scheduledTimer(withTimeInterval: 0.2, repeats: true) { [weak self] _ in
+        Task { @MainActor in if let self, let s = self.writer { self.progress = Double(s.progress) }
+        }
+      }
+      session.exportAsynchronously { [weak self] in
+        DispatchQueue.main.async {
+          guard let self else { return }
+          self.timer?.invalidate()
+          self.writer = nil
+          self.progress = nil
+          defer { try? FileManager.default.removeItem(at: tmp) }
+          if session.status == .completed {
+            do {
+              try commitMovie(tmp, target)
+              self.result = target
+            } catch { self.error = error.localizedDescription }
+          } else if session.status != .cancelled {
+            self.error = session.error?.localizedDescription ?? "Экспорт прерван"
+          }
+        }
+      }
+    } catch { self.error = error.localizedDescription }
+  }
+}
