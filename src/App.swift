@@ -58,7 +58,8 @@ struct Panel: View {
   }
   var body: some View {
     VStack(alignment: .leading, spacing: 12) {
-      Toggle("Авто Pi при открытии", isOn: $s.automatic).toggleStyle(.switch).controlSize(.small)
+      Toggle("Автокоррекция при открытии", isOn: $s.automatic).toggleStyle(.switch).controlSize(
+        .small)
       Text("Профиль").font(.title3.bold())
       ForEach(Profile.allCases, id: \.self) { p in
         Button {
@@ -128,9 +129,10 @@ struct Editor: View {
       if s.analyzing {
         ProgressView().controlSize(.small)
         Text(s.stage).lineLimit(1).truncationMode(.middle)
+        Button("Отменить", action: s.stopAgent).disabled(s.stopping)
       } else if s.progress == nil {
         if s.previous != nil { Button("Отменить авто", action: s.undoPi) }
-        Button(action: s.analyze) { Label("Авто · Pi", systemImage: "sparkles") }.disabled(
+        Button(action: s.analyze) { Label("Автокоррекция", systemImage: "sparkles") }.disabled(
           s.url == nil || s.progress != nil
         ).keyboardShortcut("i")
       }
@@ -178,7 +180,8 @@ struct Editor: View {
               Image(systemName: "water.waves").font(.system(size: 56)).foregroundStyle(aqua)
               Text("Перетащи одно или несколько видео").font(.title.bold()).multilineTextAlignment(
                 .center)
-              Text("Один ролик — редактор  ·  Несколько — автомонтаж").foregroundStyle(.secondary)
+              Text("Один ролик — редактор  ·  Несколько — настройки монтажа").foregroundStyle(
+                .secondary)
               Button("Выбрать видео", action: s.choose).controlSize(.large)
             }.frame(maxWidth: .infinity, maxHeight: .infinity)
           }
@@ -199,6 +202,7 @@ struct Editor: View {
         s.receiveDrop(items)
         return true
       }
+      .sheet(isPresented: $s.editingReel) { MontageSheet(s: s) }
       .alert(
         "AquaLens", isPresented: Binding(get: { s.error != nil }, set: { if !$0 { s.error = nil } })
       ) {
@@ -220,7 +224,8 @@ struct Editor: View {
     menu.addItem(withTitle: "", action: nil, keyEquivalent: "").submenu = main
     let file = NSMenu(title: "Файл")
     file.addItem(withTitle: "Открыть…", action: #selector(choose), keyEquivalent: "o").target = self
-    file.addItem(withTitle: "Авто · Pi", action: #selector(analyze), keyEquivalent: "i").target =
+    file.addItem(withTitle: "Автокоррекция", action: #selector(analyze), keyEquivalent: "i")
+      .target =
       self
     file.addItem(withTitle: "Автомонтаж…", action: #selector(montage), keyEquivalent: "M").target =
       self
@@ -228,6 +233,14 @@ struct Editor: View {
     file.addItem(
       withTitle: "Закрыть", action: #selector(NSWindow.performClose(_:)), keyEquivalent: "w")
     menu.addItem(withTitle: "", action: nil, keyEquivalent: "").submenu = file
+    let edit = NSMenu(title: "Правка")
+    for (name, action, key) in [
+      ("Вырезать", "cut:", "x"), ("Копировать", "copy:", "c"), ("Вставить", "paste:", "v"),
+      ("Выбрать всё", "selectAll:", "a"),
+    ] {
+      edit.addItem(withTitle: name, action: NSSelectorFromString(action), keyEquivalent: key)
+    }
+    menu.addItem(withTitle: "", action: nil, keyEquivalent: "").submenu = edit
     NSApp.mainMenu = menu
     window = NSWindow(
       contentRect: NSRect(x: 0, y: 0, width: 1160, height: 730),
@@ -251,8 +264,43 @@ struct Editor: View {
   @objc func analyze() { studio.analyze() }
   @objc func montage() { studio.montage() }
   @objc func save() { studio.save() }
+  func applicationShouldTerminate(_ sender: NSApplication) -> NSApplication.TerminateReply {
+    if studio.analyzing {
+      requestStop()
+      return .terminateCancel
+    }
+    if studio.progress != nil {
+      studio.error = "Дождись завершения экспорта или отмени его."
+      return .terminateCancel
+    }
+    return .terminateNow
+  }
+  func requestStop() {
+    if studio.stopping {
+      studio.quitAfterStop = true
+      return
+    }
+    let alert = NSAlert()
+    alert.messageText = "Остановить обработку и выйти?"
+    alert.informativeText =
+      "Незавершённый результат не сохранится. Исходные видео останутся на месте."
+    alert.addButton(withTitle: "Продолжить работу")
+    alert.addButton(withTitle: "Остановить и выйти")
+    if alert.runModal() == .alertSecondButtonReturn {
+      if studio.analyzing {
+        studio.quitAfterStop = true
+        studio.stopAgent()
+      } else {
+        DispatchQueue.main.async { NSApp.terminate(nil) }
+      }
+    }
+  }
   func windowShouldClose(_ sender: NSWindow) -> Bool {
-    if studio.analyzing || studio.progress != nil {
+    if studio.analyzing {
+      requestStop()
+      return false
+    }
+    if studio.progress != nil {
       studio.error = "Дождись завершения операции или отмени экспорт."
       return false
     }

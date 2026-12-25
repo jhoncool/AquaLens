@@ -57,8 +57,38 @@ final class StateBox: @unchecked Sendable {
   }
 }
 @MainActor final class Studio: ObservableObject {
+  @Published var reel = ReelOptions()
+  @Published var lengthText = "30"
+  var validSeconds: Int? {
+    guard let n = Int(lengthText), (5...180).contains(n) else { return nil }
+    return n
+  }
+  @Published var reelFiles: [URL] = []
+  @Published var editingReel = false
+  @Published var destination: URL?
+  @Published var reelError = ""
   let player = AVPlayer()
   @Published var stage = ""
+  @Published var stopping = false
+  var agentTask: Process?
+  var quitAfterStop = false
+  func stopAgent() {
+    guard let agentTask, !stopping else { return }
+    stopping = true
+    stage = "Остановка агента…"
+    if agentTask.isRunning { agentTask.terminate() }
+  }
+  func finishAgent() -> Bool {
+    let cancelled = stopping
+    agentTask = nil
+    analyzing = false
+    stopping = false
+    if quitAfterStop {
+      quitAfterStop = false
+      DispatchQueue.main.async { NSApp.terminate(nil) }
+    }
+    return !cancelled
+  }
   @Published var analyzing = false
   @Published var suggestion = ""
   @Published var automatic = UserDefaults.standard.bool(forKey: "autoPi") {
@@ -78,6 +108,7 @@ final class StateBox: @unchecked Sendable {
     let amount, warmth, water, contrast, detail, exposure: Double
   }
   func analyze() {
+    guard !editingReel else { return }
     guard let url, !analyzing, progress == nil else { return }
     if playing { toggle() }
     let job = agentProcess()
@@ -88,18 +119,18 @@ final class StateBox: @unchecked Sendable {
     let pipe = Pipe()
     job.standardOutput = pipe
     job.standardError = FileHandle.nullDevice
-    stage = "Pi и Qwen анализируют кадры…"
+    stage = "Агент анализирует кадры…"
     analyzing = true
     job.terminationHandler = { [weak self] proc in
       let data = pipe.fileHandleForReading.readDataToEndOfFile()
       let advice = try? JSONDecoder().decode(Advice.self, from: data)
       DispatchQueue.main.async {
         guard let self else { return }
-        self.analyzing = false
+        guard self.finishAgent() else { return }
         guard self.url == url else { return }
         guard proc.terminationStatus == 0, let d = advice else {
           self.error =
-            "Pi не вернул настройки. Проверь доступ к видео, установку агента и свободную память. Текущая коррекция сохранена."
+            "Агент не вернул настройки. Проверь доступ к видео, установку агента и свободную память. Текущая коррекция сохранена."
           return
         }
         self.previous = (self.profile, self.grade)
@@ -111,7 +142,10 @@ final class StateBox: @unchecked Sendable {
         self.viewMode = 1
       }
     }
-    do { try job.run() } catch {
+    do {
+      try job.run()
+      agentTask = job
+    } catch {
       analyzing = false
       self.error = error.localizedDescription
     }
@@ -147,6 +181,7 @@ final class StateBox: @unchecked Sendable {
   private var resume = false
 
   func choose() {
+    guard !editingReel else { return }
     guard progress == nil, !analyzing else { return }
     let panel = NSOpenPanel()
     panel.allowedContentTypes = [.movie, .mpeg4Movie, .quickTimeMovie]
@@ -277,6 +312,7 @@ final class StateBox: @unchecked Sendable {
   }
   func cancel() { writer?.cancelExport() }
   func save() {
+    guard !editingReel else { return }
     guard !analyzing, writer == nil, let asset, let url else { return }
     if playing { toggle() }
     let panel = NSSavePanel()

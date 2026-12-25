@@ -1,79 +1,189 @@
-import sys, json, tempfile, subprocess as sp
+"""Планирование и сборка ролика. Все длительности плана считаются в кадрах."""
+
+import json
+import signal
+import subprocess as sp
+import sys
+import tempfile
+from dataclasses import dataclass
 from pathlib import Path
-from analyze import analyze, root, here
+
+from analyze import analyze, root, sample_count, stop_processing
+
+FPS = 30
+
 
 def report(text):
-    print(text,flush=True)
+    print(text, flush=True)
 
-def select(inputs,mixed,photos=False):
-    candidates=[]
-    for order,item in enumerate(inputs):
-        file,duration=item['path'],item['duration']
-        report(f'Pi анализирует видео {order+1} из {len(inputs)}')
-        advice=analyze(file,duration,True)
-        n=12 if duration>22 else 6
-        picks=advice.pop('picks',[])
-        if not isinstance(picks,list): picks=[]
-        seen=set()
-        for pick in picks:
-            if not isinstance(pick,dict): continue
-            i=pick.get('index')
-            score=pick.get('score')
-            if type(i)!=int or i in seen or not 1<=i<=n or type(score)!=int or not 1<=score<=100:continue
+
+@dataclass
+class Moment:
+    source: int
+    center: float
+    score: int
+    role: str
+    photo: bool
+    grade: dict
+
+
+@dataclass
+class Shot:
+    moment: Moment
+    start: float
+    span: float
+    frames: int
+
+
+def candidates(inputs, settings):
+    result = []
+    for order, item in enumerate(inputs):
+        duration = item["duration"]
+        report(f"Агент анализирует видео {order + 1} из {len(inputs)}")
+        grade = analyze(item["path"], duration, settings)
+        picks = grade.pop("picks", [])
+        if not settings["grade"]:
+            grade["amount"] = 0
+        n = sample_count(duration, settings)
+        seen = set()
+        for pick in picks if isinstance(picks, list) else []:
+            if not isinstance(pick, dict):
+                continue
+            i, score = pick.get("index"), pick.get("score")
+            if type(i) != int or not 1 <= i <= n or i in seen:
+                continue
+            if type(score) != int or not 1 <= score <= 100:
+                continue
             seen.add(i)
-            t=(i-.5)*duration/n
-            candidates.append((score,order,t,mixed and pick.get('kind')=='photo',advice))
-        if not seen: raise ValueError('Pi не выбрал фрагмент')
-    chosen=[]
-    remaining=30
-    # Сначала берём лучший момент из каждого источника, затем добавляем остальные.
-    for first in [True,False]:
-        for score,order,t,photo,grade in sorted(candidates,key=lambda x:-x[0]):
-            if remaining<2:break
-            used=[c for c in chosen if c[0]==order]
-            if first != (not used):continue
-            if photos:photo=True
-            elif not chosen and len(candidates)==1:photo=False
-            if photo and not photos and sum(c[4] for c in chosen)>=3:photo=False
-            duration=inputs[order]['duration']
-            length=min(remaining,2 if photo else min(duration,5))
-            start=t if photo else min(max(0,t-length/2),duration-length)
-            end=start+(.1 if photo else length)
-            if any(start<c[2]+.3 and end>c[1]-.3 for c in used):continue
-            chosen.append((order,start,end,length,photo,grade))
-            remaining-=length
-    if not chosen: raise ValueError('Нет подходящих фрагментов')
-    if not photos and all(c[4] for c in chosen):
-        order,t,_,length,_,grade=chosen[0]
-        length=min(inputs[order]['duration'],length)
-        start=max(0,t-length/2)
-        start=min(start,inputs[order]['duration']-length)
-        chosen[0]=(order,start,start+length,length,False,grade)
-    return sorted(chosen,key=lambda c:c[:2])
+            role = pick.get("role")
+            if role not in ("open", "main", "end"):
+                role = "main"
+            photo = settings["mode"] == "photos" or (
+                settings["mode"] == "mixed" and pick.get("kind") == "photo")
+            result.append(Moment(order, (i - .5) * duration / n, score, role, photo, grade))
+        if not seen:
+            raise ValueError("Агент не выбрал фрагменты")
+    return result
 
-def render(inputs,chosen,out,trim):
-    ff=[root/'video/bin/ffmpeg','-v','error','-nostdin','-n']
-    with tempfile.TemporaryDirectory(prefix='aquacut-') as folder:
-        base=Path(folder)
-        parts=[]
-        for k,(order,start,end,length,photo,grade) in enumerate(chosen):
-            item=inputs[order]
-            report(f'Монтаж {k+1} из {len(chosen)} · '+('стоп-кадр' if photo else 'видео'))
-            src=base/f'cut{k}.mp4'
-            sp.run([trim,item['path'],src,str(start),str(end-start),json.dumps(grade)],check=True,timeout=240)
-            vf='scale=1920:1080:force_original_aspect_ratio=decrease:force_divisible_by=2,pad=1920:1080:(ow-iw)/2:(oh-ih)/2,setsar=1'
-            if photo:vf+=',trim=end_frame=1,setpts=PTS-STARTPTS,tpad=stop_mode=clone:stop_duration=2'
-            vf+=',fps=30,format=yuv420p'
-            audio='0:a:0' if item['audio'] and not photo else '1:a:0'
-            part=base/f'p{k}.mp4'
-            sp.run(ff+['-i',src,'-f','lavfi','-i','anullsrc=r=48000:cl=stereo','-map','0:v:0','-map',audio,
-                       '-vf',vf,'-af',f'aresample=48000,apad,afade=t=in:d=0.04,afade=t=out:st={max(0,length-.08)}:d=0.08',
-                       '-t',str(length),'-c:v','libx264','-crf','17','-preset','veryfast','-c:a','aac','-ar','48000','-ac','2',part],check=True,timeout=180)
-            parts.append('file '+part.name)
-        listing=base/'list.txt'
-        listing.write_text('\n'.join(parts)+'\n')
-        sp.run(ff+['-f','concat','-safe','1','-i',listing,'-c:v','copy','-c:a','aac','-t','30','-movflags','+faststart',out],check=True,timeout=120)
 
-if __name__=='__main__':
-    items=json.loads(sys.argv[1])
-    render(items,select(items,sys.argv[2]=="mixed",sys.argv[2]=="photos"),sys.argv[3],sys.argv[4])
+def plan(inputs, moments, settings):
+    budget = settings["seconds"] * FPS
+    chosen = []
+    if not moments:
+        raise ValueError("Нет подходящих сцен")
+    # Защищаем развязку до распределения времени между остальными планами.
+    final = max(moments, key=lambda m: (m.role == "end", m.role != "open",
+                                       m.score + 12*m.center/inputs[m.source]["duration"]))
+    others = sorted((m for m in moments if m is not final),
+                    key=lambda m: (m.role == "open", m.role != "end", m.score), reverse=True)
+    if settings["mode"] == "mixed" and all(m.photo for m in moments):
+        final.photo = False
+
+    def take(m, last=False):
+        nonlocal budget
+        duration = inputs[m.source]["duration"]
+        photo = m.photo
+        if photo and settings["mode"] == "mixed" and sum(c.moment.photo for c in chosen) >= 3:
+            return False
+        wanted = settings["hold"] if photo else settings["clip"]
+        if last and not photo:
+            wanted += 1
+        frames = min(budget, wanted * FPS)
+        if not photo:
+            frames = min(frames, int(duration*FPS))
+        if frames < (FPS if photo else 2*FPS) and chosen:
+            return False
+        span = min(.15, duration) if photo else frames/FPS
+        # Оставляем больше времени после события в завершающем плане.
+        start = max(0, min(duration-span, m.center - span*(0 if photo else .42 if last else .5)))
+        for other in chosen:
+            if other.moment.source != m.source:
+                continue
+            if start < other.start + other.span + .15 and start + span > other.start - .15:
+                return False
+        chosen.append(Shot(m, start, span, frames))
+        budget -= frames
+        return True
+
+    take(final, True)
+    # Сначала даём шанс каждому исходнику, затем добираем лучшие сцены.
+    for fresh in (True, False):
+        for m in others:
+            if budget < FPS:
+                break
+            if fresh and any(c.moment.source == m.source for c in chosen):
+                continue
+            if any(c.moment is m for c in chosen):
+                continue
+            take(m)
+    # Маленький остаток распределяем по доступным краям снятых сцен.
+    # Расширяем без повторов, сохраняя исходную скорость и выбранный темп.
+    for shot in chosen:
+        if budget == 0 or shot.moment.photo:
+            continue
+        earlier = [s.start+s.span for s in chosen if s.moment.source == shot.moment.source
+                   and s.start < shot.start]
+        later = [s.start for s in chosen if s.moment.source == shot.moment.source
+                 and s.start > shot.start]
+        low = max(earlier, default=0)
+        high = min(later, default=inputs[shot.moment.source]["duration"])
+        extra = min(budget, 2*FPS, max(0, int((high-low-shot.span)*FPS)))
+        shot.frames += extra
+        budget -= extra
+        shot.span = shot.frames/FPS
+        shot.start = max(low, min(high-shot.span, shot.start-extra/(2*FPS)))
+    body = sorted(chosen[1:], key=lambda c: (c.moment.role != "open", c.moment.source, c.start))
+    return body + [chosen[0]]
+
+
+def render(inputs, chosen, out, trim, settings):
+    ff = [root/"video/bin/ffmpeg", "-v", "error", "-nostdin", "-n"]
+    sound = settings["sound"] and settings["mode"] != "photos"
+    with tempfile.TemporaryDirectory(prefix="aquacut-") as folder:
+        base = Path(folder)
+        parts = []
+        for k, shot in enumerate(chosen):
+            m = shot.moment
+            item = inputs[m.source]
+            last = k == len(chosen)-1
+            name = "стоп-кадр" if m.photo else "видео"
+            report(f"Монтаж {k+1} из {len(chosen)} · {name}")
+            src = base/f"cut{k}.mp4"
+            sp.run([trim, item["path"], src, str(shot.start), str(shot.span),
+                    json.dumps(m.grade)], check=True, timeout=240)
+            frames = shot.frames
+            length = frames/FPS
+            vf = ("scale=1920:1080:force_original_aspect_ratio=decrease:force_divisible_by=2,"
+                  "pad=1920:1080:(ow-iw)/2:(oh-ih)/2,setsar=1,setpts=PTS-STARTPTS,fps=30,format=yuv420p")
+            if m.photo:
+                vf += ",trim=end_frame=1"
+            vf += f",tpad=stop_mode=clone:stop={frames},trim=end_frame={frames}"
+            fade = min(frames//2, {"fade": 30, "slow": 60, "cut": 0}[settings["ending"]])
+            if last and fade:
+                vf += f",fade=t=out:s={frames-fade-1}:n={fade}"
+            audio = "0:a:0" if sound and item["audio"] and not m.photo else "1:a:0"
+            release = min(length/2, max(.35, fade/FPS)) if last else .06
+            af = (f"aresample=48000,asetpts=PTS-STARTPTS,apad,atrim=end_sample={frames*1600},"
+                  f"afade=t=in:d=0.04,afade=t=out:st={length-release}:d={release}")
+            part = base/f"p{k}.mov"
+            # Звук кодируем в AAC один раз, чтобы стыки не накапливали задержку.
+            sp.run(ff+["-i", src, "-f", "lavfi", "-i", "anullsrc=r=48000:cl=stereo",
+                       "-map", "0:v:0", "-map", audio, "-vf", vf, "-af", af,
+                       "-c:v", "libx264", "-crf", "17", "-preset", "veryfast",
+                       "-c:a", "pcm_s16le", "-ar", "48000", "-ac", "2", part],
+                   check=True, timeout=180)
+            parts.append("file "+part.name)
+        listing = base/"list.txt"
+        listing.write_text("\n".join(parts)+"\n")
+        report("Сохранение готового ролика…")
+        audio_args = ["-c:a", "aac"] if sound else ["-an"]
+        sp.run(ff+["-f", "concat", "-safe", "1", "-i", listing, "-c:v", "copy"] +
+               audio_args+["-movflags", "+faststart", out], check=True, timeout=120)
+
+
+if __name__ == "__main__":
+    signal.signal(signal.SIGTERM, stop_processing)
+    request = json.load(sys.stdin)
+    inputs, options = request["inputs"], request["options"]
+    selected = plan(inputs, candidates(inputs, options), options)
+    render(inputs, selected, sys.argv[1], sys.argv[2], options)
