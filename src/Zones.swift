@@ -8,6 +8,7 @@ struct CutInfo: Decodable {
 
 struct ZoneGuide: Decodable {
   let focus: String
+  let accent: String?
   let box, reef: [Double]
   let center, subjectPower, reefPower: Double
 
@@ -22,49 +23,145 @@ struct ZoneGuide: Decodable {
 // Координаты модели отсчитываются от верхнего левого угла. Для одиночного
 // объекта они служат подсказкой при выборе маски, а не границей фильтра.
 final class ZoneTrack: @unchecked Sendable {
-  let guide: ZoneGuide
-  let masks: [CIImage]
-  let start: Double
-  let step: Double
-  static let black = CIImage(color: .black).cropped(to: CGRect(x: 0, y: 0, width: 1, height: 1))
-
-  init?(_ asset: AVAsset, _ start: Double, _ span: Double, _ grade: Grade, _ g: ZoneGuide) {
-    guard Self.kernel != nil,
-      (g.subjectPower > 0 && g.rect(g.box) != nil) || (g.reefPower > 0 && g.rect(g.reef) != nil)
-    else { return nil }
-    guide = g
-    self.start = start
-    step = 0.25
-    var values: [CIImage] = []
-    if let area = g.rect(g.box), g.subjectPower > 0 && g.focus == "single" {
-      let gen = AVAssetImageGenerator(asset: asset)
-      gen.appliesPreferredTrackTransform = true
-      gen.maximumSize = CGSize(width: 640, height: 640)
-      gen.requestedTimeToleranceBefore = CMTime(value: 1, timescale: 20)
-      gen.requestedTimeToleranceAfter = gen.requestedTimeToleranceBefore
-      let count = max(1, Int(ceil(span / step)))
-      for i in 0...count {
-        let t = start + min(Double(i) * step, max(0, span - 0.04))
-        let mask: CIImage? = autoreleasepool {
-          guard
-            let frame = try? gen.copyCGImage(
-              at: CMTime(seconds: t, preferredTimescale: 60000), actualTime: nil)
-          else { return nil }
-          let ci = CIImage(cgImage: frame)
-          let engine = Engine.shared
-          guard
-            let rgb = engine.context.createCGImage(
-              engine.filter(ci, grade), from: ci.extent, format: .RGBA8, colorSpace: engine.space)
-          else { return nil }
-          return Self.foreground(rgb, area)
-        }
-        values.append(mask ?? Self.black)
-      }
-    }
-    masks = values
+  struct Sample {
+    let at: Double
+    let rect: CGRect?
+    let reef: CGRect?
+    let mask: CIImage?
+    let contour: CGRect?
+    let certainty: Double
   }
 
-  static func foreground(_ rgb: CGImage, _ box: CGRect) -> CIImage? {
+  private struct Outline {
+    let mask: CIImage
+    let bounds: CGRect
+  }
+
+  let guide: ZoneGuide
+  let samples: [Sample]
+  static let black = CIImage(color: .black).cropped(to: CGRect(x: 0, y: 0, width: 1, height: 1))
+
+  // Запрос Vision использует координаты от нижнего левого угла. Все области
+  // ZoneGuide и Sample храним в системе миниатюры от верхнего левого угла.
+  private final class Follower {
+    private(set) var seed: CGRect
+    var rect: CGRect
+    var certainty = 1.0
+    private var sequence = VNSequenceRequestHandler()
+    private var tracker: VNTrackObjectRequest?
+
+    init?(_ box: CGRect?) {
+      guard let box else { return nil }
+      seed = box
+      rect = box
+    }
+    func anchor(_ bounds: CGRect) {
+      seed = bounds
+      rect = bounds
+      sequence = VNSequenceRequestHandler()
+      tracker = nil
+      certainty = 1
+    }
+    private func flip(_ box: CGRect) -> CGRect {
+      CGRect(x: box.minX, y: 1 - box.maxY, width: box.width, height: box.height)
+    }
+    func update(_ image: CGImage) {
+      let request =
+        tracker
+        ?? VNTrackObjectRequest(
+          detectedObjectObservation: VNDetectedObjectObservation(boundingBox: flip(rect)))
+      request.trackingLevel = .accurate
+      let ok = (try? sequence.perform([request], on: image)) != nil
+      if ok, let hit = request.results?.first as? VNDetectedObjectObservation,
+        hit.confidence >= 0.35
+      {
+        let next = flip(hit.boundingBox).intersection(CGRect(x: 0, y: 0, width: 1, height: 1))
+        if !next.isNull && next.width > seed.width * 0.35 && next.height > seed.height * 0.35
+          && next.width < seed.width * 2.5 && next.height < seed.height * 2.5
+          && abs(next.midX - rect.midX) < 0.25 && abs(next.midY - rect.midY) < 0.3
+        {
+          rect = next
+          request.inputObservation = hit
+          tracker = request
+          certainty = min(1.0, certainty + 0.18)
+          return
+        }
+      }
+      tracker = nil
+      sequence = VNSequenceRequestHandler()
+      certainty *= 0.68
+    }
+  }
+
+  init?(_ asset: AVAsset, _ start: Double, _ span: Double, _ grade: Grade, _ g: ZoneGuide) {
+    let box = g.subjectPower > 0 || g.reefPower > 0 ? g.rect(g.box) : nil
+    let reef = g.reefPower > 0 ? g.rect(g.reef) : nil
+    guard Self.kernel != nil, box != nil || reef != nil, span > 0 else { return nil }
+    guide = g
+    let gen = AVAssetImageGenerator(asset: asset)
+    gen.appliesPreferredTrackTransform = true
+    gen.maximumSize = CGSize(width: 704, height: 704)
+    gen.requestedTimeToleranceBefore = CMTime(value: 1, timescale: 30)
+    gen.requestedTimeToleranceAfter = gen.requestedTimeToleranceBefore
+    let step = g.focus == "single" ? 0.20 : 0.35
+    let last = start + max(0, span - 1.0 / 30)
+    let anchor = min(last, max(start, g.center))
+    var values: [Sample] = []
+    // Начинаем с размеченного кадра и независимо отслеживаем в обе стороны.
+    for direction in [1.0, -1.0] {
+      let animal = Follower(box)
+      let bottom = Follower(reef)
+      let distance = direction > 0 ? last - anchor : anchor - start
+      let count = max(0, Int(ceil(distance / step)))
+      var previous: CGRect?
+      var lastHit = anchor
+      for i in 0...count {
+        if Task.isCancelled { return nil }
+        let t = anchor + direction * min(Double(i) * step, distance)
+        let point: Sample? = autoreleasepool {
+          var actual = CMTime.zero
+          guard
+            let frame = try? gen.copyCGImage(
+              at: CMTime(seconds: t, preferredTimescale: 60000), actualTime: &actual)
+          else { return nil }
+          let at = actual.seconds.isFinite ? actual.seconds : t
+          let ci = CIImage(cgImage: frame)
+          let engine = Engine.shared
+          let input = engine.filter(ci, grade.resolved(at: at))
+          guard
+            let rgb = engine.context.createCGImage(
+              input, from: ci.extent, format: .RGBA8, colorSpace: engine.space)
+          else { return nil }
+          animal?.update(rgb)
+          bottom?.update(rgb)
+          if i == 0 && direction < 0 {
+            previous = values.first?.contour
+            if let previous { animal?.anchor(previous) }
+            return nil
+          }
+          var outline: Outline?
+          if g.focus == "single", let animal {
+            if abs(at - lastHit) > 0.65 { previous = nil }
+            outline = Self.foreground(rgb, animal.rect, previous)
+            if let outline {
+              if i == 0 { animal.anchor(outline.bounds) }
+              previous = outline.bounds
+              lastHit = at
+              animal.certainty = min(1, animal.certainty + 0.5)
+            }
+          }
+          return Sample(
+            at: at, rect: animal?.rect, reef: bottom?.rect, mask: outline?.mask,
+            contour: outline?.bounds, certainty: animal?.certainty ?? 0)
+        }
+        if let point { values.append(point) }
+      }
+    }
+    guard !values.isEmpty else { return nil }
+    samples = values.sorted { $0.at < $1.at }
+  }
+
+  private static func foreground(_ rgb: CGImage, _ box: CGRect, _ previous: CGRect?) -> Outline? {
     let req = VNGenerateForegroundInstanceMaskRequest()
     let handler = VNImageRequestHandler(cgImage: rgb)
     guard (try? handler.perform([req])) != nil, let obs = req.results?.first else { return nil }
@@ -82,6 +179,10 @@ final class ZoneTrack: @unchecked Sendable {
     let stride = CVPixelBufferGetBytesPerRow(buf)
     var size = [Int](repeating: 0, count: 256)
     var inside = size
+    var minX = [Int](repeating: w, count: 256)
+    var minY = [Int](repeating: h, count: 256)
+    var maxX = size
+    var maxY = size
     let xmin = Int(box.minX * Double(w))
     let xmax = Int(box.maxX * Double(w))
     let ymin = Int(box.minY * Double(h))
@@ -91,74 +192,173 @@ final class ZoneTrack: @unchecked Sendable {
         let id = Int(bytes[y * stride + x])
         if id == 0 { continue }
         size[id] += 1
+        minX[id] = min(minX[id], x)
+        minY[id] = min(minY[id], y)
+        maxX[id] = max(maxX[id], x + 1)
+        maxY[id] = max(maxY[id], y + 1)
         if x >= xmin && x < xmax && y >= ymin && y < ymax { inside[id] += 1 }
       }
     }
+    // У крупного животного рамка модели иногда охватывает только голову.
+    // Проверяем как покрытие этой рамки, так и согласие с предыдущим силуэтом.
+    // Для маленькой рыбы отсеиваем маски, захватившие целиком окружающий риф.
     var best = 0
+    var bestBounds = CGRect.zero
     var score = 0.0
+    let boxSize = max(1, (xmax - xmin) * (ymax - ymin))
+    let small = Double(boxSize) / Double(w * h) < 0.15
     for id in obs.allInstances where id > 0 && id < 256 && size[id] > 0 {
-      let overlap =
-        Double(inside[id]) / Double(max(1, size[id] + (xmax - xmin) * (ymax - ymin) - inside[id]))
-      if overlap > score {
-        score = overlap
+      let bounds = CGRect(
+        x: Double(minX[id]) / Double(w), y: Double(minY[id]) / Double(h),
+        width: Double(maxX[id] - minX[id]) / Double(w),
+        height: Double(maxY[id] - minY[id]) / Double(h))
+      let overlap = Double(inside[id]) / Double(max(1, size[id] + boxSize - inside[id]))
+      let covers = Double(inside[id]) / Double(boxSize)
+      let insideRatio = Double(inside[id]) / Double(size[id])
+      var continuity = 0.0
+      if let previous {
+        let common = previous.intersection(bounds)
+        let area = common.isNull ? 0 : common.width * common.height
+        continuity =
+          area
+          / max(0.00001, previous.width * previous.height + bounds.width * bounds.height - area)
+      }
+      let area = Double(size[id]) / Double(w * h)
+      let near = hypot(bounds.midX - box.midX, bounds.midY - box.midY)
+      // Для одной хорошо различимой фигуры допускаем ошибку разметки Qwen.
+      // На малой области такое послабление часто выбирает целый риф вместо рыбы.
+      let isolated =
+        !small && obs.allInstances.count == 1 && area > 0.035 && area < 0.42 && near < 0.50
+        && bounds.width < 0.88 && bounds.height < 0.96
+      let fits =
+        Double(size[id]) <= (small ? 1.5 : 4) * Double(boxSize)
+        && insideRatio > (small ? 0.36 : 0.10) && overlap > 0.052 && covers > 0.055
+      guard area < 0.86, fits || continuity > 0.46 || isolated else { continue }
+      let match = overlap + 0.62 * continuity + 0.14 * covers + (isolated ? 0.055 : 0)
+      if match > score {
+        score = match
         best = id
+        bestBounds = bounds
       }
     }
-    guard score > 0.045,
+    guard best > 0,
       let mask = try? obs.generateScaledMaskForImage(
         forInstances: IndexSet(integer: best), from: handler)
     else { return nil }
     let ci = CIImage(cvPixelBuffer: mask, options: [.colorSpace: NSNull()])
-    return ci.clampedToExtent().applyingGaussianBlur(sigma: 3.8).cropped(to: ci.extent)
+    return Outline(
+      mask: ci.clampedToExtent().applyingGaussianBlur(sigma: 3.8).cropped(to: ci.extent),
+      bounds: bestBounds)
   }
 
   static let kernel = CIColorKernel(
     source: """
       kernel vec4 ocean(__sample p, __sample local, __sample broad, __sample left, __sample right,
-          vec4 roi, vec4 coral, vec2 dims, float fraction, float single, float strength, float reefPower) {
+          vec4 roi, vec4 coral, vec2 dims, float fraction, float validity, float single,
+          float strength, float reefPower, float accent, float mini) {
         vec2 uv=destCoord()/dims;
         uv.y=1.0-uv.y;
         vec2 sd=min(uv-roi.xy,roi.zw-uv);
         vec2 rd=min(uv-coral.xy,coral.zw-uv);
-        float group=smoothstep(-0.09,0.065,min(sd.x,sd.y));
-        float bottom=smoothstep(-0.14,0.075,min(rd.x,rd.y));
+        float group=smoothstep(-0.045,0.055,min(sd.x,sd.y));
+        float bottom=smoothstep(-0.09,0.080,min(rd.x,rd.y));
         float y=dot(p.rgb,vec3(0.2126,0.7152,0.0722));
         float bg=dot(broad.rgb,vec3(0.2126,0.7152,0.0722));
         float edge=clamp(y-bg,-0.085,0.085);
-        float textureWeight=smoothstep(0.003,0.040,abs(local.g-broad.g)+abs(edge)*0.5);
-        float deepBlue=smoothstep(0.08,0.38,broad.b-broad.r);
-        float visible=smoothstep(0.04,0.23,y)*(1.0-smoothstep(0.78,0.99,y));
-        float mask=mix(group*(0.20+0.80*textureWeight)*(1.0-0.95*deepBlue),mix(left.r,right.r,fraction),single);
-        float subject=mask*strength;
-        float reef=bottom*(1.0-mask)*(1.0-deepBlue)*(0.35+0.65*textureWeight)*reefPower;
+        float textureWeight=smoothstep(0.004,0.048,abs(local.g-broad.g)+abs(edge)*0.5);
+        float deepBlue=smoothstep(0.09,0.36,broad.b-broad.r);
+        float visible=smoothstep(0.055,0.22,y)*(1.0-smoothstep(0.73,0.965,y));
+        float approximate=group*(0.20+0.80*textureWeight)*(1.0-0.94*deepBlue);
+        float selected=mix(left.r,right.r,fraction);
+        // При неуверенном контуре маленькой рыбы поддерживаем видимые жёлтые детали.
+        float gold=smoothstep(0.095,0.26,min(local.r,local.g)-local.b)
+                  *(1.0-smoothstep(0.07,0.22,local.r-local.g));
+        float close=smoothstep(-0.26,0.025,min(sd.x,sd.y));
+        float fallback=max(0.28*approximate,mini*max(accent,0.0)*gold*close*0.78);
+        float mask=mix(approximate,selected+(1.0-validity)*fallback,single);
+        float subject=clamp(mask*strength,0.0,1.0);
+        float reef=bottom*(1.0-mask)*(1.0-deepBlue)*(0.25+0.75*textureWeight)*reefPower;
         vec3 chroma=p.rgb-vec3(y);
-        vec3 change=subject*(chroma*0.22+vec3(0.066,0.033,0.009)+vec3(edge*0.40));
-        change+=reef*(chroma*0.46+vec3(0.028,0.009,-0.012)+vec3(edge*0.52));
+        float sat=max(max(p.r,p.g),p.b)-min(min(p.r,p.g),p.b);
+        float room=1.0-smoothstep(0.13,0.53,sat);
+        float warm=max(0.0,accent)*(1.0-smoothstep(0.045,0.29,broad.b-broad.r))
+                   *(1.0-0.55*smoothstep(0.095,0.32,broad.r-broad.b));
+        float cool=max(0.0,-accent);
+        vec3 hue=vec3(0.011,0.003,-0.009)
+            + warm*vec3(0.071,0.026,-0.072) + cool*vec3(-0.020,0.005,0.025);
+        vec3 shape=chroma*0.60*room + hue*room + vec3(0.022+edge*0.46);
+        shape+=mini*gold*max(accent,0.0)*vec3(0.22,-0.045,0.0);
+        // Keep bright, pale markings from turning cyan when the red channel is lost.
+        float pale=smoothstep(0.33,0.80,y)*smoothstep(0.03,0.24,p.b-p.r);
+        shape-=pale*chroma*0.99*max(accent,0.0);
+        vec3 change=subject*shape;
+        change+=reef*(chroma*0.36*room+vec3(0.016,0.005,-0.013)*room+vec3(edge*0.42));
         return vec4(clamp(p.rgb+visible*change,0.0,1.0),p.a);
       }
       """)
 
-  func apply(_ image: CIImage, _ time: Double) -> CIImage {
+  func apply(
+    _ image: CIImage, _ time: Double, subject: Double? = nil,
+    reef: Double? = nil, tone: String? = nil
+  ) -> CIImage {
     let rect = image.extent
-    let pos = max(0, min(Double(max(0, masks.count - 1)), (time - start) / step))
-    let i = Int(pos)
-    func fit(_ index: Int) -> CIImage {
-      let m = masks.isEmpty ? Self.black : masks[min(index, masks.count - 1)]
-      return m.transformed(
-        by: CGAffineTransform(scaleX: rect.width / m.extent.width, y: rect.height / m.extent.height)
-      )
+    let index = samples.firstIndex { $0.at >= time } ?? samples.count - 1
+    let a = samples[max(0, index - 1)]
+    let b = samples[index]
+    let f = b.at > a.at ? min(1, max(0, (time - a.at) / (b.at - a.at))) : 0
+    func lerp(_ left: CGRect?, _ right: CGRect?) -> CGRect? {
+      guard let x = left, let y = right else { return left ?? right }
+      return CGRect(
+        x: x.minX + (y.minX - x.minX) * f, y: x.minY + (y.minY - x.minY) * f,
+        width: x.width + (y.width - x.width) * f, height: x.height + (y.height - x.height) * f)
     }
-    func vector(_ values: [Double]) -> CIVector {
-      guard let r = guide.rect(values) else { return CIVector(x: -2, y: -2, z: -1, w: -1) }
+    let focus = lerp(a.rect, b.rect)
+    // При коротком сбое между двумя уверенными масками продолжаем их движение.
+    // Для длинного пропуска плавно ослабляем эффект, вместо замороженного силуэта.
+    var lhs = a
+    var rhs = b
+    if guide.focus == "single" && (a.mask == nil || b.mask == nil) {
+      if let prev = samples.last(where: { $0.at <= time && $0.mask != nil }),
+        let next = samples.first(where: { $0.at >= time && $0.mask != nil }),
+        next.at - prev.at < 0.66
+      {
+        lhs = prev
+        rhs = next
+      }
+    }
+    let fraction = rhs.at > lhs.at ? min(1, max(0, (time - lhs.at) / (rhs.at - lhs.at))) : 0
+    func fit(_ point: Sample, _ other: Sample, _ distance: Double) -> CIImage {
+      guard let m = point.mask else { return Self.black.clampedToExtent().cropped(to: rect) }
+      let origin = point.contour ?? point.rect
+      let target = other.contour ?? origin
+      let dx = ((target?.midX ?? 0) - (origin?.midX ?? 0)) * distance * rect.width
+      let dy = ((origin?.midY ?? 0) - (target?.midY ?? 0)) * distance * rect.height
+      return m.transformed(
+        by: CGAffineTransform(
+          scaleX: rect.width / m.extent.width,
+          y: rect.height / m.extent.height)
+      )
+      .transformed(by: CGAffineTransform(translationX: dx, y: dy))
+    }
+    func vector(_ r: CGRect?) -> CIVector {
+      guard let r else { return CIVector(x: -2, y: -2, z: -1, w: -1) }
       return CIVector(x: r.minX, y: r.minY, z: r.maxX, w: r.maxY)
     }
     let cl = image.clampedToExtent()
     let scale = max(rect.width, rect.height) / 960
+    let confidence = a.certainty * (1 - f) + b.certainty * f
+    let valid = (lhs.mask == nil ? 0.0 : 1 - fraction) + (rhs.mask == nil ? 0.0 : fraction)
+    let hue = tone ?? guide.accent
+    let accent = hue == "warm" ? 1.0 : hue == "cool" ? -1.0 : 0.0
+    let small = guide.rect(guide.box).map { $0.width * $0.height < 0.15 } ?? false
     let args: [Any] = [
       image, cl.applyingGaussianBlur(sigma: scale * 1.6).cropped(to: rect),
-      cl.applyingGaussianBlur(sigma: scale * 6).cropped(to: rect), fit(i), fit(i + 1),
-      vector(guide.box), vector(guide.reef), CIVector(x: rect.width, y: rect.height),
-      pos - Double(i), guide.focus == "single" ? 1.0 : 0.0, guide.subjectPower, guide.reefPower,
+      cl.applyingGaussianBlur(sigma: scale * 6).cropped(to: rect), fit(lhs, rhs, fraction),
+      fit(rhs, lhs, 1 - fraction),
+      vector(focus), vector(lerp(a.reef, b.reef)), CIVector(x: rect.width, y: rect.height),
+      fraction, valid, guide.focus == "single" ? 1.0 : 0.0,
+      (subject ?? guide.subjectPower) * confidence,
+      reef ?? guide.reefPower, accent, small ? 1.0 : 0.0,
     ]
     return Self.kernel?.apply(extent: rect, arguments: args) ?? image
   }

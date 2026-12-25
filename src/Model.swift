@@ -67,16 +67,25 @@ final class StateBox: @unchecked Sendable {
   @Published var hevc = (UserDefaults.standard.object(forKey: "hevc") as? Bool) ?? true {
     didSet { UserDefaults.standard.set(hevc, forKey: "hevc") }
   }
+  @Published var adaptiveColor = true {
+    didSet {
+      result = nil
+      refresh()
+    }
+  }
   var exportGrade: Grade {
     var copy = grade
     copy.stamp = stamp
+    if !adaptiveColor { copy.curve = nil }
     return copy
   }
   var savedReel: ReelOptions?
+  var sourceVersions: [SourceVersion] = []
   @Published var proposal: ReelProposal?
+  @Published var preview: PreviewSelection?
   @Published var limitAgent = false { didSet { if oldValue != limitAgent { discardPlan() } } }
   @Published var reel = ReelOptions() {
-    didSet { if oldValue.prompt != reel.prompt { discardPlan() } }
+    didSet { if oldValue.prompt != reel.prompt || oldValue.calm != reel.calm { discardPlan() } }
   }
   @Published var lengthText = "30" {
     didSet { if limitAgent && oldValue != lengthText { discardPlan() } }
@@ -126,6 +135,7 @@ final class StateBox: @unchecked Sendable {
   }
   struct Advice: Decodable {
     let profile: String, reason: String
+    let curve: [GradeKey]?
     let amount, warmth, water, contrast, detail, exposure: Double
   }
   func analyze() {
@@ -142,14 +152,24 @@ final class StateBox: @unchecked Sendable {
     job.standardError = FileHandle.nullDevice
     stage = "Агент анализирует кадры…"
     analyzing = true
-    job.terminationHandler = { [weak self] proc in
+    // Длинная кривая может превысить буфер Pipe. Читаем параллельно с анализом.
+    do {
+      try job.run()
+      agentTask = job
+    } catch {
+      analyzing = false
+      self.error = error.localizedDescription
+      return
+    }
+    DispatchQueue.global(qos: .userInitiated).async { [weak self] in
       let data = pipe.fileHandleForReading.readDataToEndOfFile()
+      job.waitUntilExit()
       let advice = try? JSONDecoder().decode(Advice.self, from: data)
       DispatchQueue.main.async {
         guard let self else { return }
         guard self.finishAgent() else { return }
         guard self.url == url else { return }
-        guard proc.terminationStatus == 0, let d = advice else {
+        guard job.terminationStatus == 0, let d = advice else {
           self.error =
             "Агент не вернул настройки. Проверь доступ к видео, установку агента и свободную память. Текущая коррекция сохранена."
           return
@@ -158,17 +178,10 @@ final class StateBox: @unchecked Sendable {
         self.profile = d.profile == "deep" ? .deep : (d.profile == "medium" ? .medium : .shallow)
         self.grade = Grade(
           amount: d.amount, warmth: d.warmth, water: d.water, contrast: d.contrast,
-          detail: d.detail, exposure: d.exposure)
+          detail: d.detail, exposure: d.exposure, curve: d.curve)
         self.suggestion = d.reason
         self.viewMode = 1
       }
-    }
-    do {
-      try job.run()
-      agentTask = job
-    } catch {
-      analyzing = false
-      self.error = error.localizedDescription
     }
   }
   @Published var dropping = false
@@ -258,7 +271,9 @@ final class StateBox: @unchecked Sendable {
     player.replaceCurrentItem(with: nil)
     previous = nil
     suggestion = ""
+    discardPlan()
     asset = a
+    grade.curve = nil
     url = file
     time = 0
     duration = a.duration.seconds
@@ -363,7 +378,7 @@ final class StateBox: @unchecked Sendable {
       }
       session.exportAsynchronously { [weak self] in
         DispatchQueue.main.async {
-          guard let self else { return }
+          guard let self, let session = self.writer else { return }
           self.timer?.invalidate()
           self.writer = nil
           self.progress = nil

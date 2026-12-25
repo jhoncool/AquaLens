@@ -1,0 +1,172 @@
+import AVFoundation
+import SwiftUI
+import UniformTypeIdentifiers
+
+// Файл плана содержит монтажные решения, настройки и маленькие миниатюры.
+// Путь к видео всегда берём из явного выбора пользователя, никогда из документа.
+struct SavedPlan: Codable {
+  struct Source: Codable, Hashable {
+    let name: String
+    let bytes: Int
+
+    init(_ url: URL) throws {
+      guard url.isFileURL, let size = SourceVersion(url).size, size > 0 else {
+        throw Failure.message("Нет доступа к видео «\(url.lastPathComponent)».")
+      }
+      name = url.lastPathComponent
+      bytes = size
+    }
+  }
+
+  let version: Int
+  let sources: [Source]
+  let options: ReelOptions
+  let proposal: ReelProposal
+
+  init(files: [URL], options: ReelOptions, proposal: ReelProposal) throws {
+    version = 1
+    sources = try files.map(Source.init)
+    self.options = options
+    self.proposal = proposal
+    guard !sources.isEmpty, Set(sources).count == sources.count else {
+      throw Failure.message("Есть файлы с одинаковым именем и размером. Уточни список исходников.")
+    }
+  }
+
+  func match(_ urls: [URL]) -> [URL]? {
+    var selected = [Source: URL]()
+    for url in urls {
+      guard let key = try? Source(url), selected[key] == nil else { return nil }
+      selected[key] = url
+    }
+    let ordered = sources.compactMap { selected[$0] }
+    return ordered.count == sources.count ? ordered : nil
+  }
+
+  static func read(_ url: URL) throws -> SavedPlan {
+    guard let size = SourceVersion(url).size, size > 0, size <= 8 * 1024 * 1024 else {
+      throw Failure.message("Выбери файл плана AquaLens в формате JSON.")
+    }
+    let doc = try JSONDecoder().decode(SavedPlan.self, from: Data(contentsOf: url))
+    guard doc.version == 1, !doc.sources.isEmpty, Set(doc.sources).count == doc.sources.count,
+      doc.sources.allSatisfy({ !$0.name.isEmpty && !$0.name.contains("/") && $0.bytes > 0 }),
+      doc.options.prompt.count <= 1000, (5...180).contains(doc.options.seconds),
+      (0...1).contains(doc.options.subjectPower), (0...1).contains(doc.options.reefPower),
+      ["crop", "blur", "keep"].contains(doc.options.stamp),
+      ["hevc", "h264"].contains(doc.options.codec),
+      ["cut", "slow", "fade"].contains(doc.options.ending),
+      (1...30).contains(doc.proposal.shots.count), doc.proposal.summary.count <= 300,
+      doc.proposal.shots.allSatisfy({ doc.sources.indices.contains($0.source) && $0.isValid }),
+      doc.proposal.length <= 180
+    else { throw Failure.message("Формат или параметры плана не поддерживаются.") }
+    return doc
+  }
+}
+
+extension ReelProposal.Cut {
+  fileprivate var isValid: Bool {
+    guard (1...450).contains(frames), start >= 0, span > 0, span <= 15,
+      center >= start - 0.001, center <= start + span + 0.001,
+      photo ? span <= 0.151 : abs(Double(frames) / 30 - span) < 0.001,
+      ["single", "school", "reef", "water"].contains(focus),
+      ["warm", "cool", "neutral"].contains(accent ?? "neutral"), title.count <= 100,
+      [box, reef].allSatisfy({ a in
+        a.isEmpty
+          || (a.count == 4 && a.allSatisfy { (0...1).contains($0) }
+            && a[0] < a[2] && a[1] < a[3])
+      }),
+      thumbnail.count < 102400, let source = CGImageSourceCreateWithData(thumbnail as CFData, nil),
+      CGImageSourceGetType(source) as String? == UTType.jpeg.identifier,
+      let props = CGImageSourceCopyPropertiesAtIndex(source, 0, nil) as? [CFString: Any],
+      props[kCGImagePropertyPixelWidth] as? Int == 192,
+      props[kCGImagePropertyPixelHeight] as? Int == 108,
+      [grade.amount, grade.detail, grade.contrast].allSatisfy({ (0...1).contains($0) }),
+      [grade.exposure, grade.warmth, grade.water].allSatisfy({ abs($0) <= 1 })
+    else { return false }
+    if let curve = grade.curve {
+      guard curve.count <= 256 else { return false }
+      var time = -1.0
+      for key in curve {
+        guard key.at > time, key.at >= start - 1, key.at <= start + span + 1,
+          (0...3).contains(key.scale),
+          [key.exposure, key.contrast, key.detail, key.warmth, key.water].allSatisfy({
+            abs($0) <= 2
+          })
+        else { return false }
+        time = key.at
+      }
+    }
+    return true
+  }
+}
+
+extension Studio {
+  func writePlan() {
+    guard !analyzing, checkPlan(), let proposal else { return }
+    let panel = NSSavePanel()
+    panel.title = "Сохранить план монтажа"
+    panel.allowedContentTypes = [.json]
+    panel.nameFieldStringValue = "AquaLens-Plan.json"
+    panel.message =
+      "План сохранит миниатюры, названия файлов, пожелания и настройки. Для монтажа понадобятся исходники."
+    guard panel.runModal() == .OK, let url = panel.url else { return }
+    do {
+      var settings = reel
+      settings.seconds = limitAgent ? (validSeconds ?? 180) : 180
+      settings.stamp = stamp
+      settings.codec = hevc ? "hevc" : "h264"
+      let document = try SavedPlan(files: reelFiles, options: settings, proposal: proposal)
+      try JSONEncoder().encode(document).write(to: url, options: .atomic)
+      reelError = ""
+    } catch {
+      reelError = error.localizedDescription
+    }
+  }
+
+  func readPlan() {
+    guard !analyzing else { return }
+    let panel = NSOpenPanel()
+    panel.title = "Открыть план AquaLens"
+    panel.allowedContentTypes = [.json]
+    panel.allowsMultipleSelection = false
+    guard panel.runModal() == .OK, let url = panel.url else { return }
+    do {
+      let document = try SavedPlan.read(url)
+      var files = document.match(reelFiles)
+      if files == nil {
+        let picked = pickSources(
+          "Выбери исходные видео для этого плана (\(document.sources.count)). Порядок не важен.")
+        guard !picked.isEmpty else { return }
+        files = document.match(picked)
+      }
+      guard let files else {
+        throw Failure.message("Имена или размеры исходных видео не совпадают с планом.")
+      }
+      let durations = files.map { AVURLAsset(url: $0).duration.seconds }
+      guard
+        document.proposal.shots.allSatisfy({ cut in
+          let t = durations[cut.source]
+          return t.isFinite && cut.start + cut.span <= t + 0.001
+        })
+      else { throw Failure.message("Длительности записей не соответствуют плану.") }
+      restore(document, files)
+    } catch {
+      reelError = error.localizedDescription
+    }
+  }
+
+  func restore(_ document: SavedPlan, _ files: [URL]) {
+    discardPlan()
+    reelFiles = files
+    let manual = reel
+    let settings = document.options
+    limitAgent = settings.seconds < 180
+    lengthText = String(settings.seconds)
+    reel = settings
+    savedReel = manual
+    hevc = settings.codec == "hevc"
+    stamp = settings.stamp
+    sourceVersions = files.map(SourceVersion.init)
+    proposal = document.proposal
+  }
+}

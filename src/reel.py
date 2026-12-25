@@ -1,6 +1,7 @@
 """Планирование и сборка ролика. Все длительности плана считаются в кадрах."""
 
 import json
+import math
 import signal
 import subprocess as sp
 import sys
@@ -9,6 +10,7 @@ from dataclasses import dataclass
 from pathlib import Path
 
 from analyze import analyze, root, sample_count, stop_processing
+from survey import grade_for_interval, steady_window
 
 FPS = 30
 
@@ -25,6 +27,7 @@ class Moment:
     role: str
     photo: bool
     grade: dict
+    probes: list | None = None
 
 
 @dataclass
@@ -33,6 +36,35 @@ class Shot:
     start: float
     span: float
     frames: int
+
+
+def box(value):
+    if not isinstance(value, list) or len(value) != 4 or not all(
+            type(x) in (int, float) and math.isfinite(x) for x in value):
+        return []
+    scale = 1000 if max(value) > 100 else 100
+    v = [min(1, max(0, x/scale)) for x in value]
+    return v if v[2]-v[0] >= .025 and v[3]-v[1] >= .025 else []
+
+
+def areas(item):
+    """Один формат подсказок для общего плана и пользовательского монтажа."""
+    focus = item.get("focus")
+    if focus not in ("single", "school", "reef", "water"):
+        focus = "water"
+    subject = box(item.get("box")) if focus in ("single", "school") else []
+    reef = box(item.get("reef"))
+    if focus == "reef" and not reef:
+        reef = box(item.get("box"))
+    accent = item.get("accent")
+    if accent not in ("warm", "neutral", "cool"):
+        accent = "neutral"
+    return dict(focus=focus, box=subject, reef=reef, accent=accent)
+
+
+def zone_options(areas, center, settings):
+    return dict(areas, center=center, subjectPower=settings.get("subjectPower", .85),
+                reefPower=settings.get("reefPower", .40))
 
 
 def candidates(inputs, settings):
@@ -44,7 +76,9 @@ def candidates(inputs, settings):
         picks = grade.pop("picks", [])
         if not settings["grade"]:
             grade["amount"] = 0
-        n = sample_count(duration, settings)
+        points = grade.pop("_points", None)
+        times = grade.pop("_times", None)
+        n = len(times) if times else sample_count(duration, settings)
         seen = set()
         for pick in picks if isinstance(picks, list) else []:
             if not isinstance(pick, dict):
@@ -60,9 +94,15 @@ def candidates(inputs, settings):
                 role = "main"
             photo = settings["mode"] == "photos" or (
                 settings["mode"] == "mixed" and pick.get("kind") == "photo")
-            result.append(Moment(order, (i - .5) * duration / n, score, role, photo, grade))
+            center = times[i-1] if times else (i - .5) * duration / n
+            local = dict(grade)
+            if settings.get("zones", True):
+                hint = areas(pick)
+                if hint["box"] or hint["reef"]:
+                    local["zones"] = zone_options(hint, center, settings)
+            result.append(Moment(order, center, score, role, photo, local, points))
         if not seen:
-            raise ValueError("Агент не выбрал фрагменты")
+            report(f"Нет пригодных сцен в видео {order + 1}")
     return result
 
 
@@ -133,6 +173,18 @@ def plan(inputs, moments, settings):
         shot.span = shot.frames/FPS
         shot.start = max(low, min(high-shot.span, shot.start-extra/(2*FPS)))
     body = sorted(chosen[1:], key=lambda c: (c.moment.role != "open", c.moment.source, c.start))
+    if settings.get("calm", True):
+        for shot in chosen:
+            if shot.moment.photo or not shot.moment.probes:
+                continue
+            src = shot.moment.source
+            same_file = [s for s in chosen if s.moment.source == src]
+            left = max((s.start+s.span for s in same_file if s.start < shot.start), default=0.)
+            right = min((s.start for s in same_file if s.start > shot.start),
+                        default=inputs[src]["duration"])
+            shot.start, shot.frames = steady_window(
+                shot.moment.probes, shot.start, shot.frames, shot.moment.center, left, right, FPS)
+            shot.span = shot.frames / FPS
     return body + [chosen[0]]
 
 
@@ -154,8 +206,11 @@ def render(inputs, chosen, out, trim, settings):
             name = "стоп-кадр" if m.photo else "видео"
             report(f"Монтаж {k+1} из {len(chosen)} · {name}")
             src = base/f"cut{k}.mov"
+            grade = grade_for_interval(m.probes, shot.start, shot.span, m.grade)
+            if not settings.get("adaptive", True):
+                grade.pop("curve", None)
             sp.run([trim, item["path"], src, str(shot.start), str(shot.span),
-                    json.dumps(dict(m.grade, stamp=settings.get("stamp", "crop")))], check=True, timeout=240)
+                    json.dumps(dict(grade, stamp=settings.get("stamp", "crop")))], check=True, timeout=240)
             frames = shot.frames
             length = frames/FPS
             vf = ("scale=1920:1080:flags=lanczos:force_original_aspect_ratio=decrease:force_divisible_by=2,"
