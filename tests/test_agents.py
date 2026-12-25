@@ -135,6 +135,21 @@ class FullVideoTests(unittest.TestCase):
         self.assertEqual(self.source.read_bytes(), b"original")
         self.assertEqual(set(self.root.iterdir()), {self.source, self.dest})
 
+    def test_optional_color_strength_preserves_timing_and_light(self):
+        for look, amount in (("automatic", .5), ("gentle", .34), ("vivid", .56)):
+            grade = dict(amount=.5, warmth=.15, contrast=.2, detail=.23,
+                         curve=[dict(at=1.5, scale=.8)], light=dict(dim=.4))
+            with self.subTest(look=look), patch("whole.analyze", return_value=grade) as agent, \
+                    patch("whole.subprocess.run", side_effect=SystemExit(143)) as render, \
+                    self.assertRaises(SystemExit):
+                whole.correct(self.source, 14., self.dest, "Trim", "hevc", look)
+            agent.assert_called_once_with(str(self.source), 14.)
+            settings = json.loads(render.call_args.kwargs["input"])
+            self.assertAlmostEqual(settings["amount"], amount)
+            self.assertEqual(settings["curve"], grade["curve"])
+            self.assertEqual(settings["light"], grade["light"])
+            self.assertEqual(list(self.root.iterdir()), [self.source])
+
     def test_cancel_leaves_original_and_no_partial_file(self):
         with patch("whole.analyze", return_value={}), \
                 patch("whole.subprocess.run", side_effect=SystemExit(143)), self.assertRaises(SystemExit):

@@ -172,17 +172,13 @@ struct MontageSheet: View {
         .help("Сдвинуть границы планов к плавным участкам. Скорость видео остаётся 1×.")
       Button(action: s.propose) {
         Label(
-          s.proposal == nil ? "Пусть агент решит" : "Предложить другой план",
+          s.proposal == nil ? "Сначала показать план" : "Составить новый план",
           systemImage: "sparkles"
         )
-        .fontWeight(.semibold).frame(maxWidth: .infinity).padding(.vertical, 3)
-      }.controlSize(.large).buttonStyle(.borderedProminent).disabled(!canAsk)
-      if s.proposal == nil {
-        Toggle("Ограничить план агента до \(s.lengthText) с", isOn: $s.limitAgent).font(.callout)
-          .lineLimit(1)
-      } else {
-        Button("Вернуться к настройкам") { s.discardPlan() }.buttonStyle(.plain).foregroundStyle(
-          aqua)
+        .fontWeight(.medium).frame(maxWidth: .infinity).padding(.vertical, 3)
+      }.controlSize(.large).disabled(!canAsk)
+      if s.proposal != nil {
+        Button("Сбросить план") { s.discardPlan() }.buttonStyle(.plain).foregroundStyle(aqua)
       }
     }
   }
@@ -252,70 +248,43 @@ struct MontageSheet: View {
       .help("Менять коррекцию плавно вместе со светом внутри каждого плана.")
   }
 
-  var manual: some View {
-    VStack(alignment: .leading, spacing: 10) {
-      Text("Свои настройки").font(.headline)
-      Text(
-        "«Пусть агент решит» запускает 5 этапов. \(s.agent.label). Быстрый режим доступен в меню «План»."
-      )
-      .font(.callout).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
-      Divider()
-      HStack {
-        Text("Желаемая длина")
-        Spacer()
-        TextField("30", text: $s.lengthText).frame(width: 54).multilineTextAlignment(.trailing)
-        Text("с")
-        Stepper(
-          "", value: Binding(get: { s.validSeconds ?? 30 }, set: { s.lengthText = String($0) }),
-          in: 5...180
-        ).labelsHidden()
-      }
-      HStack {
-        ForEach([15, 30, 45, 60], id: \.self) { n in
-          Button {
-            s.lengthText = String(n)
-          } label: {
-            Text("\(n) с").frame(maxWidth: .infinity)
-          }
+  var preferences: some View {
+    VStack(alignment: .leading, spacing: 15) {
+      Text("Длительность").font(.headline)
+      Toggle("Ограничить длину фильма", isOn: $s.limitAgent)
+      if s.limitAgent {
+        HStack {
+          Text("До")
+          TextField("30", text: $s.lengthText).frame(width: 54).multilineTextAlignment(.trailing)
+            .accessibilityLabel("Максимальная длина в секундах")
+          Text("секунд")
+          Stepper(
+            "", value: Binding(get: { s.validSeconds ?? 30 }, set: { s.lengthText = String($0) }),
+            in: 5...180
+          ).labelsHidden()
+            .accessibilityLabel("Изменить длительность")
         }
+        if s.validSeconds == nil { Text("Введи число от 5 до 180.").foregroundStyle(.orange) }
+      } else {
+        Text("Агент выберет длительность сам, до трёх минут.").foregroundStyle(.secondary)
+          .fixedSize(horizontal: false, vertical: true)
       }
-      Text(
-        s.validSeconds == nil
-          ? "Введи целое число от 5 до 180."
-          : "От 5 до 180 с. Если материала мало, ролик будет короче."
-      ).font(.caption).foregroundStyle(s.validSeconds == nil ? Color.orange : Color.secondary)
-        .fixedSize(horizontal: false, vertical: true)
       Divider()
-      Picker("Стоп-кадры", selection: $s.reel.mode) {
-        Text("Без стоп-кадров").tag("video")
-        Text("На выбор агента").tag("mixed")
-        Text("Только стоп-кадры").tag("photos")
-      }
-      if s.reel.mode != "photos" {
-        Picker("Темп", selection: $s.reel.clip) {
-          Text("Быстрый · 3 с").tag(3)
-          Text("Средний · 5 с").tag(5)
-          Text("Спокойный · 8 с").tag(8)
-        }
-      }
-      if s.reel.mode != "video" {
-        Stepper("Стоп-кадр · \(s.reel.hold) с", value: $s.reel.hold, in: 1...5)
-      }
-      ending
-      Divider()
-      HStack {
-        Toggle("Базовый цвет", isOn: $s.reel.grade)
-        adaptation
-      }
-      Toggle("Коррекция по зонам", isOn: $s.reel.zones)
-        .help("Дополнительно выделить животное и риф по подсказкам агента.")
-      Toggle("Исходный звук", isOn: $s.reel.sound).disabled(s.reel.mode == "photos")
-    }
+      Text("Как пройдёт монтаж").font(.headline)
+      Label(
+        "Агент выберет сюжет, цвет и порядок сцен, проверит стыки и черновик.",
+        systemImage: "sparkles")
+      Label("«Начать монтаж» сразу соберёт фильм и сохранит MP4.", systemImage: "film.stack")
+      Label(
+        "«Сначала показать план» позволит проверить сцены перед сохранением.", systemImage: "eye")
+    }.font(.callout).fixedSize(horizontal: false, vertical: true).frame(
+      maxWidth: .infinity, alignment: .leading)
   }
+
   var body: some View {
     VStack(alignment: .leading, spacing: 13) {
       HStack {
-        Label("Автомонтаж", systemImage: "film.stack").font(.title2.bold())
+        Label("Настройки монтажа", systemImage: "film.stack").font(.title2.bold())
         AgentMenu(s: s)
         Menu("План") {
           Button("Быстрый план · один запрос", action: s.quickPlan).disabled(!canAsk)
@@ -327,7 +296,7 @@ struct MontageSheet: View {
         if s.proposal?.review != nil && !s.analyzing {
           Button("Как собран план") { s.showReport = true }
         }
-        Text("MP4 · 1080p · 30 кадр/с").foregroundStyle(.secondary)
+        if s.proposal?.review == nil { Text("MP4 · 1080p · 30 кадр/с").foregroundStyle(.secondary) }
       }
       Divider()
       HStack(alignment: .top, spacing: 20) {
@@ -339,7 +308,7 @@ struct MontageSheet: View {
           } else if let plan = s.proposal {
             storyboard(plan)
           } else {
-            manual
+            preferences
           }
         }.frame(width: 342)
       }.frame(height: 413, alignment: .top)
@@ -353,7 +322,7 @@ struct MontageSheet: View {
       }.disabled(s.analyzing)
       if !s.analyzing && s.reelError.isEmpty {
         Label(
-          "После нажатия «Начать монтаж» выбери папку. Имя файла уже будет заполнено.",
+          s.proposal == nil ? "Можешь оставить всё как есть. Агент подберёт параметры по исходникам." : "Нажми на сцену для просмотра и правки цвета. Готовый план можно сохранить в меню «План».",
           systemImage: "folder"
         )
         .font(.callout).foregroundStyle(.secondary)
@@ -363,7 +332,7 @@ struct MontageSheet: View {
         if s.analyzing {
           Button("Отменить анализ", action: s.stopAgent).disabled(s.stopping)
         } else {
-          Button("Закрыть") { s.editingReel = false }.keyboardShortcut(.cancelAction)
+          Button("Готово") { s.editingReel = false }.keyboardShortcut(.cancelAction)
           Button("Сбросить настройки") {
             s.discardPlan()
             s.reel = ReelOptions()
@@ -373,10 +342,10 @@ struct MontageSheet: View {
             s.hevc = true
           }
           Spacer()
-          Button("Начать монтаж…") { s.startMontage() }.buttonStyle(.borderedProminent)
+          Button(s.proposal == nil ? "Начать монтаж…" : "Сохранить фильм…") { s.startMontage() }
+            .buttonStyle(.borderedProminent)
             .disabled(
-              s.reelFiles.isEmpty
-                || (s.proposal == nil && s.validSeconds == nil) || s.reel.prompt.count > 1000)
+              !canAsk)
         }
       }.controlSize(.large)
     }.padding(21).frame(width: 762).background(Color(red: 0.07, green: 0.10, blue: 0.14))
@@ -395,24 +364,20 @@ extension Studio {
   func pickSources(_ message: String? = nil) -> [URL] {
     let panel = NSOpenPanel()
     if let message { panel.message = message }
-    panel.title = "Добавить видео"
-    panel.prompt = "Добавить"
+    panel.title = "Выбрать видео"
+    panel.prompt = reelFiles.isEmpty ? "Выбрать" : "Добавить"
     panel.allowedContentTypes = [.movie, .quickTimeMovie, .mpeg4Movie]
     panel.allowsMultipleSelection = true
     return panel.runModal() == .OK ? panel.urls : []
   }
   func addSources() {
-    for file in pickSources() where !reelFiles.contains(file) { reelFiles.append(file) }
+    appendSources(pickSources())
   }
-  func montage() {
-    guard !editingReel, !analyzing, progress == nil else { return }
-    if proposal != nil {
-      if playing { toggle() }
-      editingReel = true
-      _ = checkPlan()
-      return
-    }
-    prepareMontage(url.map { [$0] } ?? [])
+
+  func montageSettings() {
+    guard !editingReel, !analyzing else { return }
+    editingReel = true
+    if proposal != nil { _ = checkPlan() }
   }
 
   func checkPlan() -> Bool {
@@ -424,21 +389,16 @@ extension Studio {
     }
     return true
   }
-  func prepareMontage(_ files: [URL]) {
-    guard !editingReel, !analyzing, progress == nil else { return }
-    if playing { toggle() }
-    discardPlan()
-    reelFiles = files
-    reelError = ""
-    editingReel = true
-  }
   private func chooseDestination() -> URL? {
     let save = NSSavePanel()
     save.title = "Куда сохранить монтаж"
     save.allowedContentTypes = [.mpeg4Movie]
     save.nameFieldStringValue = "AquaLens-Highlights.mp4"
-    save.message = "Выбери папку для готового ролика. Предложенное имя можно оставить."
-    save.prompt = "Начать монтаж"
+    save.message =
+      proposal == nil
+      ? "\(agent.label). Агент выберет лучшие моменты, проверит черновик и сохранит готовый фильм. Скорость видео останется 1×."
+      : "Фильм будет собран по готовому плану без повторного анализа."
+    save.prompt = proposal == nil ? "Начать монтаж" : "Сохранить фильм"
     return save.runModal() == .OK ? save.url : nil
   }
   func discardPlan() {
@@ -455,30 +415,62 @@ extension Studio {
     reelError = ""
   }
   func propose() {
+    guard editingReel else { return }
     runMontage(preparing: true)
   }
-  func startMontage() {
-    runMontage(preparing: false)
+  func quickPlan() {
+    guard editingReel else { return }
+    runMontage(preparing: true, quick: true)
   }
 
-  func quickPlan() { runMontage(preparing: true, quick: true) }
-  private func runMontage(preparing: Bool, quick: Bool = false) {
-    guard editingReel, !analyzing, progress == nil, !reelFiles.isEmpty, reel.prompt.count <= 1000
-    else { return }
-    if !preparing, proposal != nil, !checkPlan() { return }
+  func startMontage() {
+    guard !analyzing else { return }
+    if !editingReel && reelFiles.isEmpty {
+      openFiles(pickSources("Выбери исходники для одного короткого фильма."))
+    }
+    guard !reelFiles.isEmpty, validRequest(), let destination = chooseDestination() else { return }
+    startMontage(to: destination)
+  }
+
+  func startMontage(to destination: URL) {
+    guard !analyzing, !reelFiles.isEmpty, validRequest() else { return }
+    guard !reelFiles.contains(where: { sameFile($0, destination) }) else {
+      presentError("Выбери другое имя, чтобы сохранить оригинал.")
+      return
+    }
+    outputs = []
+    expectedOutputs = 1
+    runMontage(preparing: proposal == nil, destination: destination)
+  }
+
+  private func validRequest() -> Bool {
+    guard reel.prompt.count <= 1000, !limitAgent || validSeconds != nil else {
+      presentError(
+        "Проверь настройки монтажа. Пожелания могут занимать до 1000 символов, длина фильма — от 5 до 180 секунд."
+      )
+      return false
+    }
+    if proposal != nil && !checkPlan() {
+      presentError("Исходники изменились. Запусти монтаж заново.")
+      return false
+    }
+    return true
+  }
+
+  // Без адреса назначения завершаем работу на плане для предварительного просмотра.
+  // Если адрес выбран заранее, передаём результат пяти этапов сразу в экспорт.
+  private func runMontage(preparing: Bool, quick: Bool = false, destination: URL? = nil) {
+    guard !analyzing, !reelFiles.isEmpty, validRequest() else { return }
     let files = reelFiles
     let versions = files.map(SourceVersion.init)
     let plan = preparing ? nil : proposal
+    guard preparing || (plan != nil && destination != nil) else { return }
     var options = reel
     options.codec = hevc ? "hevc" : "h264"
     options.stamp = stamp
     if preparing {
-      guard !limitAgent || validSeconds != nil else { return }
       options.grade = true
       options.seconds = limitAgent ? (validSeconds ?? 30) : 180
-    } else if plan == nil {
-      guard let seconds = validSeconds else { return }
-      options.seconds = seconds
     }
     reelError = ""
     var items = [[String: Any]]()
@@ -487,7 +479,7 @@ extension Studio {
       guard source.isPlayable, source.duration.seconds.isFinite, source.duration.seconds > 0.3,
         !source.tracks(withMediaType: .video).isEmpty
       else {
-        reelError = "Не удалось прочитать видео " + file.lastPathComponent
+        presentError("Не удалось прочитать видео «\(file.lastPathComponent)».")
         return
       }
       items.append([
@@ -495,53 +487,44 @@ extension Studio {
         "audio": !source.tracks(withMediaType: .audio).isEmpty,
       ])
     }
-    let target: URL
     let tmp: URL
     if preparing {
-      target = FileManager.default.temporaryDirectory.appendingPathComponent(
+      tmp = FileManager.default.temporaryDirectory.appendingPathComponent(
         "aqualens-\(UUID().uuidString).json")
-      tmp = target
+    } else if let destination {
+      tmp = temporaryMovie(destination)
     } else {
-      guard let dest = chooseDestination() else { return }
-      target = dest
-      tmp = temporaryMovie(target)
-      guard !(files + [url].compactMap { $0 }).contains(where: { sameFile($0, target) }) else {
-        reelError = "Выбери другое имя, чтобы сохранить оригинал."
-        return
-      }
+      return
     }
-    let job = agentProcess(plan == nil ? agent : .qwen)
+    let job = agentProcess(preparing ? agent : .qwen)
     let pipe = progressPipe(for: job)
+    activity = preparing ? "Агент составляет план" : "Собираем фильм"
     stage =
       preparing
       ? (quick ? "Быстрый план…" : "1/5 · Исследователь · Подготовка") : "Подготовка монтажа…"
     analyzing = true
-    if !preparing { result = nil }
     job.terminationHandler = { [weak self] proc in
       pipe.fileHandleForReading.readabilityHandler = nil
       DispatchQueue.main.async {
         defer { try? FileManager.default.removeItem(at: tmp) }
         guard let self, self.finishAgent() else { return }
         guard proc.terminationStatus == 0 else {
-          if preparing {
-            self.reelError =
-              "Ошибка на этапе «\(self.stage)». \(self.agent.troubleshooting)"
-          } else {
-            self.error =
-              "Монтаж прерван на этапе «" + self.stage
-              + "». Проверь доступ к файлам и место на диске. "
-              + (plan == nil ? self.agent.troubleshooting : "")
-          }
+          let hint =
+            preparing ? self.agent.troubleshooting : "Проверь доступ к файлам и место на диске."
+          self.presentError("Ошибка на этапе «\(self.stage)». \(hint)")
+          return
+        }
+        guard files == self.reelFiles, versions == files.map(SourceVersion.init) else {
+          self.presentError("Исходники изменились во время работы. Запусти монтаж заново.")
           return
         }
         if preparing {
           guard let data = try? Data(contentsOf: tmp),
             let answer = try? JSONDecoder().decode(ReelProposal.self, from: data),
             !answer.shots.isEmpty,
-            answer.shots.allSatisfy({ files.indices.contains($0.source) && $0.frames > 0 }),
-            files == self.reelFiles, versions == files.map(SourceVersion.init)
+            answer.shots.allSatisfy({ files.indices.contains($0.source) && $0.frames > 0 })
           else {
-            self.reelError = "Не удалось прочитать план агента."
+            self.presentError("Не удалось прочитать план агента.")
             return
           }
           if self.savedReel == nil { self.savedReel = self.reel }
@@ -550,12 +533,15 @@ extension Studio {
           self.reel.grade = true
           self.sourceVersions = versions
           self.proposal = answer
-        } else {
+          if let destination {
+            self.runMontage(preparing: false, destination: destination)
+          }
+        } else if let destination {
           do {
-            try commitMovie(tmp, target)
-            self.result = target
-            NSWorkspace.shared.open(target)
-          } catch { self.error = error.localizedDescription }
+            try commitMovie(tmp, destination)
+            self.outputs = [destination]
+            NSWorkspace.shared.open(destination)
+          } catch { self.presentError(error.localizedDescription) }
         }
       }
     }
@@ -580,14 +566,12 @@ extension Studio {
           quick
           ? ["-B", director, "prepare", tmp.path]
           : ["-B", scripts.appendingPathComponent("pipeline.py").path, tmp.path, trim]
-      } else if plan != nil {
-        job.arguments = ["-B", director, "export", tmp.path, trim]
       } else {
-        job.arguments = ["-B", scripts.appendingPathComponent("reel.py").path, tmp.path, trim]
+        job.arguments = ["-B", director, "export", tmp.path, trim]
       }
       try job.run()
       agentTask = job
-      if !preparing { editingReel = false }
+      if destination != nil { editingReel = false }
       DispatchQueue.global().async {
         defer { try? input.fileHandleForWriting.close() }
         try? input.fileHandleForWriting.write(contentsOf: data)
@@ -595,7 +579,7 @@ extension Studio {
     } catch {
       pipe.fileHandleForReading.readabilityHandler = nil
       analyzing = false
-      reelError = error.localizedDescription
+      presentError(error.localizedDescription)
     }
   }
 }

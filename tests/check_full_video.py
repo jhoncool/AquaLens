@@ -35,16 +35,17 @@ def check(bundle):
         generate("-f", "lavfi", "-i", "testsrc2=size=640x360:rate=30", "-t", "3",
                  "-vf", "select='lt(t,1)+not(mod(n,3))'", "-fps_mode", "vfr", "-an",
                  "-c:v", "libx264", "variable.mp4")
-        for name in ("silent.mp4", "portrait.mp4", "pcm.mov", "variable.mp4"):
+        for name, look in (("silent.mp4", "automatic"), ("portrait.mp4", "gentle"),
+                           ("pcm.mov", "vivid"), ("variable.mp4", "automatic")):
             source = folder/name
             result = folder/(source.stem+"-result.mp4")
             before, size, sound = inspect(ffmpeg, source)
             with patch("whole.analyze", return_value=dict(grade)):
-                whole.correct(source, 2. if name == "pcm.mov" else 3., result, trim, "h264")
+                whole.correct(source, 2. if name == "pcm.mov" else 3., result, trim, "h264", look)
             after, new_size, new_sound = inspect(ffmpeg, result)
             assert (len(before), size, sound) == (len(after), new_size, new_sound), name
             assert before and max(abs(a-b) for a, b in zip(before, after)) < .002, name
-            print(f"{name} · {len(before)} frames · {size} · OK")
+            print(f"{name} · {look} · {len(before)} frames · {size} · OK")
 
 
 if __name__ == "__main__":

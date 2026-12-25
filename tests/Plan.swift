@@ -9,6 +9,50 @@ import Foundation
     defer { try? fm.removeItem(at: folder) }
     let files = ["one.mp4", "two.mp4"].map { folder.appendingPathComponent($0) }
     for file in files { try Data([1, 2, 3]).write(to: file) }
+    // Импорт из Finder и из диалога всегда остаётся на главном экране.
+    let picker = Studio()
+    precondition(picker.agent == .qwen && picker.colorLook == .automatic && !picker.limitAgent)
+    picker.openFiles([])
+    picker.openFiles([files[0]])
+    precondition(picker.reelFiles == [files[0]] && !picker.editingReel && !picker.analyzing)
+    picker.agent = .astra
+    let alias = folder.appendingPathComponent("alias.MP4")
+    try fm.createSymbolicLink(at: alias, withDestinationURL: files[0])
+    picker.openFiles([files[0], files[1], alias])
+    precondition(picker.reelFiles == files && !picker.editingReel && picker.agentTask == nil)
+    let existing = folder.appendingPathComponent("one-Color.mp4")
+    try Data([7]).write(to: existing)
+    let other = folder.appendingPathComponent("b/ONE.mov")
+    let names = Studio.colorDestinations([files[0], other, files[0]], in: folder)
+    precondition(names.map { $0.lastPathComponent } == [
+      "one-Color-2.mp4", "ONE-Color-3.mp4", "one-Color-4.mp4",
+    ])
+    picker.startMontage(to: files[0])
+    precondition(picker.error != nil && picker.agentTask == nil)
+    picker.error = nil
+    picker.correctWholeFile(files[0], files[1])
+    precondition(picker.error != nil && picker.agentTask == nil)
+    picker.error = nil
+    picker.openFiles([existing, folder])
+    precondition(picker.reelFiles == files && picker.error != nil)
+    picker.error = nil
+    picker.analyzing = true
+    picker.openFiles([existing])
+    picker.montageSettings()
+    precondition(picker.reelFiles == files && !picker.editingReel)
+    picker.analyzing = false
+    picker.montageSettings()
+    picker.openFiles([existing])
+    precondition(picker.editingReel && picker.reelFiles == files && !picker.analyzing)
+    picker.editingReel = false
+    picker.limitAgent = true
+    picker.lengthText = "0"
+    picker.startMontage(to: folder.appendingPathComponent("test.mp4"))
+    precondition(picker.error != nil && picker.agentTask == nil)
+    for file in files {
+      let bytes = try Data(contentsOf: file)
+      precondition(bytes == Data([1, 2, 3]))
+    }
     let image = NSBitmapImageRep(
       bitmapDataPlanes: nil, pixelsWide: 192, pixelsHigh: 108,
       bitsPerSample: 8, samplesPerPixel: 3, hasAlpha: false, isPlanar: false,
@@ -83,10 +127,10 @@ import Foundation
       precondition((try? SavedPlan.read(url)) == nil)
     }
     let s = Studio()
-    precondition(s.agent == .qwen && s.analyzeOnOpen == s.automatic)
+    precondition(s.agent == .qwen && !s.editingReel && !s.analyzing)
     s.agent = .astra
     precondition(
-      !s.analyzeOnOpen && agentProcess(s.agent).environment?["AQUALENS_AGENT"] == "gpt-6.3-astra")
+      agentProcess(s.agent).environment?["AQUALENS_AGENT"] == "gpt-6.3-astra")
     s.chooseAgent(.qwen)
     s.restore(copy, files)
     precondition(s.agent == .qwen && s.proposal?.review?.agent == .astra)
@@ -106,7 +150,7 @@ import Foundation
     try Data([4, 5, 6, 7]).write(to: files[0])
     precondition(!s.checkPlan() && s.proposal == nil && copy.match(files) == nil)
     print(
-      "Проверены запись и чтение плана, настройки, порядок, изменённые файлы и некорректные данные."
+      "Проверены импорт, защита исходников и копий, настройки, запись и чтение плана, некорректные данные."
     )
   }
 }

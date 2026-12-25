@@ -26,71 +26,135 @@ extension Studio {
   }
 
   func onlyColor() {
-    guard !editingReel, !analyzing, progress == nil else { return }
-    let source: URL
-    if let url {
-      source = url
+    guard !editingReel, !analyzing else { return }
+    if reelFiles.isEmpty {
+      openFiles(
+        pickSources("Выбери одну или несколько записей. Для каждой сохранится отдельная копия."))
+    }
+    guard let first = reelFiles.first else { return }
+    let codec = hevc ? "HEVC" : "H.264"
+    if reelFiles.count == 1 {
+      let save = NSSavePanel()
+      save.title = "Только цвет"
+      save.message =
+        "\(agent.label). Сохраним «\(first.lastPathComponent)» целиком, с исходным размером кадра, звуком и датой в кадре. Сжатие \(codec)."
+      save.allowedContentTypes = [.mpeg4Movie]
+      save.nameFieldStringValue = first.deletingPathExtension().lastPathComponent + "-Color.mp4"
+      save.prompt = "Сохранить копию"
+      guard save.runModal() == .OK, let target = save.url else { return }
+      correctWholeFile(first, target)
     } else {
       let panel = NSOpenPanel()
-      panel.title = "Только цвет · выбери одну запись"
-      panel.allowedContentTypes = [.movie, .quickTimeMovie, .mpeg4Movie]
+      panel.title = "Только цвет · папка для копий"
+      panel.message =
+        "\(agent.label). Сохраним видео целиком, по одному MP4 на каждый исходник. Файлов в очереди — \(reelFiles.count). Сжатие \(codec)."
+      panel.canChooseFiles = false
+      panel.canChooseDirectories = true
+      panel.canCreateDirectories = true
       panel.allowsMultipleSelection = false
-      guard panel.runModal() == .OK, let choice = panel.url else { return }
-      source = choice
+      panel.prompt = "Сохранить копии"
+      guard panel.runModal() == .OK, let folder = panel.url else { return }
+      correctBatch(in: folder)
     }
-    if playing { toggle() }
-    let save = NSSavePanel()
-    save.title = "Только цвет · сохранить копию"
-    save.message =
-      "\(agent.label). Вся запись «\(source.lastPathComponent)» с автоматическим цветом. Сохранятся звук, размер кадра и дата в кадре. Сжатие \(hevc ? "HEVC" : "H.264")."
-    save.allowedContentTypes = [.mpeg4Movie]
-    save.nameFieldStringValue = source.deletingPathExtension().lastPathComponent + "-Color.mp4"
-    save.prompt = "Запустить"
-    guard save.runModal() == .OK, let target = save.url else { return }
-    correctWholeFile(source, target)
+  }
+
+  // Одинаковые имена исходников из разных папок получают разные имена.
+  // При пакетном сохранении замена существующего файла никогда не разрешена.
+  static func colorDestinations(_ files: [URL], in folder: URL) -> [URL] {
+    var reserved = Set<String>()
+    return files.map { input in
+      let base = input.deletingPathExtension().lastPathComponent + "-Color"
+      var number = 1
+      while true {
+        let name = base + (number == 1 ? "" : "-\(number)") + ".mp4"
+        let target = folder.appendingPathComponent(name)
+        if reserved.insert(name.precomposedStringWithCanonicalMapping.lowercased()).inserted,
+          !FileManager.default.fileExists(atPath: target.path)
+        {
+          return target
+        }
+        number += 1
+      }
+    }
   }
 
   func correctWholeFile(_ source: URL, _ target: URL) {
-    guard !editingReel, !analyzing, progress == nil else { return }
-    let asset = AVURLAsset(url: source)
-    guard asset.isPlayable, asset.duration.seconds.isFinite, asset.duration.seconds > 0,
-      !asset.tracks(withMediaType: .video).isEmpty
-    else {
-      error = "Не удалось открыть исходное видео."
-      return
-    }
-    let protected = [source] + reelFiles + [url].compactMap { $0 }
-    guard !protected.contains(where: { sameFile($0, target) }) else {
+    guard !editingReel, !analyzing else { return }
+    guard !([source] + reelFiles).contains(where: { sameFile($0, target) }) else {
       error = "Выбери другое имя, чтобы сохранить оригинал."
       return
     }
-    let version = SourceVersion(source)
-    let tmp = temporaryMovie(target)
+    outputs = []
+    expectedOutputs = 1
+    runColor([ColorJob(source, target)], index: 0, allowReplace: true)
+  }
+
+  func correctBatch(in folder: URL) {
+    guard !editingReel, !analyzing, !reelFiles.isEmpty else { return }
+    let targets = Self.colorDestinations(reelFiles, in: folder)
+    let jobs = zip(reelFiles, targets).map { ColorJob($0, $1) }
+    outputs = []
+    expectedOutputs = jobs.count
+    runColor(jobs, index: 0, allowReplace: false)
+  }
+
+  private struct ColorJob {
+    let source: URL
+    let target: URL
+    let version: SourceVersion
+    init(_ source: URL, _ target: URL) {
+      self.source = source
+      self.target = target
+      version = SourceVersion(source)
+    }
+  }
+
+  private func runColor(_ jobs: [ColorJob], index: Int, allowReplace: Bool) {
+    let item = jobs[index]
+    let source = item.source
+    let asset = AVURLAsset(url: source)
+    guard item.version == SourceVersion(source), asset.isPlayable, asset.duration.seconds.isFinite,
+      asset.duration.seconds > 0, !asset.tracks(withMediaType: .video).isEmpty
+    else {
+      error = "Не удалось прочитать «\(source.lastPathComponent)». Проверь исходный файл."
+      return
+    }
+    let tmp = temporaryMovie(item.target)
     let job = agentProcess(agent)
     let pipe = progressPipe(for: job)
     let trim = Bundle.main.executableURL!.deletingLastPathComponent().appendingPathComponent("Trim")
     let script = Bundle.main.resourceURL!.appendingPathComponent("whole.py")
     job.arguments = [
       "-B", script.path, source.path, String(asset.duration.seconds), tmp.path,
-      trim.path, hevc ? "hevc" : "h264",
+      trim.path, hevc ? "hevc" : "h264", colorLook.rawValue,
     ]
+    activity =
+      jobs.count > 1
+      ? "Файл \(index+1) из \(jobs.count) · \(source.lastPathComponent)" : source.lastPathComponent
     stage = "Только цвет · Подготовка"
     analyzing = true
-    result = nil
     job.terminationHandler = { [weak self] proc in
       pipe.fileHandleForReading.readabilityHandler = nil
       DispatchQueue.main.async {
         defer { try? FileManager.default.removeItem(at: tmp) }
         guard let self, self.finishAgent() else { return }
-        guard proc.terminationStatus == 0, version == SourceVersion(source) else {
+        guard proc.terminationStatus == 0, item.version == SourceVersion(source) else {
           self.error =
-            "Не удалось завершить «\(self.stage)». Проверь видео и доступ к папке. \(self.agent.troubleshooting)"
+            "Не удалось обработать «\(source.lastPathComponent)». Проверь видео и доступ к папке. \(self.agent.troubleshooting)"
           return
         }
         do {
-          try commitMovie(tmp, target)
-          self.result = target
-          NSWorkspace.shared.open(target)
+          if allowReplace {
+            try commitMovie(tmp, item.target)
+          } else {
+            try FileManager.default.moveItem(at: tmp, to: item.target)
+          }
+          self.outputs.append(item.target)
+          if index + 1 < jobs.count {
+            self.runColor(jobs, index: index + 1, allowReplace: false)
+          } else if jobs.count == 1 {
+            NSWorkspace.shared.open(item.target)
+          }
         } catch { self.error = error.localizedDescription }
       }
     }

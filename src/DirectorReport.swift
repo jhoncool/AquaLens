@@ -51,7 +51,7 @@ struct PlanningProgress: View {
         ProgressView()
       }
       Text(status).font(.headline).fixedSize(horizontal: false, vertical: true)
-      Text("\(agent.label). Сначала покажем план. Сохранить фильм можно будет после просмотра.")
+      Text("\(agent.label). После анализа можно будет проверить и изменить план.")
         .foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
     }.padding(.horizontal, 12).frame(maxWidth: .infinity, maxHeight: .infinity)
   }
