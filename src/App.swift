@@ -89,7 +89,15 @@ struct Home: View {
     HStack(spacing: 14) {
       Image(systemName: "water.waves").font(.system(size: 26, weight: .medium))
         .foregroundStyle(aqua).accessibilityHidden(true)
-      Text("AquaLens").font(.system(size: 20, weight: .semibold))
+      HStack(alignment: .firstTextBaseline, spacing: 8) {
+        Text("AquaLens").font(.system(size: 20, weight: .semibold))
+        if let version = Bundle.main.object(forInfoDictionaryKey: "CFBundleShortVersionString")
+          as? String, !version.isEmpty
+        {
+          Text("v\(version)").font(.callout.monospacedDigit()).foregroundStyle(.secondary)
+            .accessibilityLabel("Версия \(version)")
+        }
+      }.fixedSize()
       Spacer()
       Label(s.agent.label, systemImage: s.agent == .qwen ? "desktopcomputer" : "cloud")
         .foregroundStyle(s.agent == .qwen ? Color.secondary : aqua)
