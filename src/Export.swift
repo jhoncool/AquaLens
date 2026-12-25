@@ -9,8 +9,13 @@ enum Failure: LocalizedError {
   }
 }
 
-func exportSession(_ asset: AVAsset, _ grade: Grade, _ dest: URL) throws -> AVAssetExportSession {
-  guard let s = AVAssetExportSession(asset: asset, presetName: AVAssetExportPresetHighestQuality),
+func exportSession(_ asset: AVAsset, _ grade: Grade, _ dest: URL, hevc: Bool = false) throws
+  -> AVAssetExportSession
+{
+  guard
+    let s = AVAssetExportSession(
+      asset: asset,
+      presetName: hevc ? AVAssetExportPresetHEVCHighestQuality : AVAssetExportPresetHighestQuality),
     s.supportedFileTypes.contains(.mp4)
   else { throw Failure.message("Экспорт MP4 для этого формата недоступен.") }
   s.outputURL = dest

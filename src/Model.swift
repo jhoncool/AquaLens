@@ -57,13 +57,35 @@ final class StateBox: @unchecked Sendable {
   }
 }
 @MainActor final class Studio: ObservableObject {
-  @Published var reel = ReelOptions()
-  @Published var lengthText = "30"
+  @Published var stamp = UserDefaults.standard.string(forKey: "stampMode") ?? "crop" {
+    didSet {
+      UserDefaults.standard.set(stamp, forKey: "stampMode")
+      result = nil
+      refresh()
+    }
+  }
+  @Published var hevc = (UserDefaults.standard.object(forKey: "hevc") as? Bool) ?? true {
+    didSet { UserDefaults.standard.set(hevc, forKey: "hevc") }
+  }
+  var exportGrade: Grade {
+    var copy = grade
+    copy.stamp = stamp
+    return copy
+  }
+  var savedReel: ReelOptions?
+  @Published var proposal: ReelProposal?
+  @Published var limitAgent = false { didSet { if oldValue != limitAgent { discardPlan() } } }
+  @Published var reel = ReelOptions() {
+    didSet { if oldValue.prompt != reel.prompt { discardPlan() } }
+  }
+  @Published var lengthText = "30" {
+    didSet { if limitAgent && oldValue != lengthText { discardPlan() } }
+  }
   var validSeconds: Int? {
     guard let n = Int(lengthText), (5...180).contains(n) else { return nil }
     return n
   }
-  @Published var reelFiles: [URL] = []
+  @Published var reelFiles: [URL] = [] { didSet { if oldValue != reelFiles { discardPlan() } } }
   @Published var editingReel = false
   @Published var destination: URL?
   @Published var reelError = ""
@@ -247,7 +269,7 @@ final class StateBox: @unchecked Sendable {
     aspect = abs(size.width / size.height)
     let fps = String(format: "%.2f", v.nominalFrameRate).replacingOccurrences(of: ".00", with: "")
     info = "\(Int(abs(size.width))) × \(Int(abs(size.height)))   ·   \(fps) кадр/с"
-    box.set(grade, split)
+    box.set(exportGrade, split)
     let item = AVPlayerItem(asset: a)
     item.videoComposition = Engine.shared.composition(a) { [box] in box.read() }
     status = item.observe(\.status, options: [.new]) { [weak self] it, _ in
@@ -275,7 +297,7 @@ final class StateBox: @unchecked Sendable {
 
   var split: Double { viewMode == 1 ? position : (viewMode == 0 ? 1 : 0) }
   func refresh() {
-    box.set(grade, split)
+    box.set(exportGrade, split)
     guard !playing, let item = player.currentItem else { return }
     update?.cancel()
     let action = DispatchWorkItem { [weak item] in
@@ -332,7 +354,7 @@ final class StateBox: @unchecked Sendable {
     }
     let tmp = temporaryMovie(target)
     do {
-      let session = try exportSession(asset, grade, tmp)
+      let session = try exportSession(asset, exportGrade, tmp, hevc: hevc)
       progress = 0
       result = nil
       writer = session

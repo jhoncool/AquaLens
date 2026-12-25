@@ -57,7 +57,7 @@ struct Panel: View {
     }
   }
   var body: some View {
-    VStack(alignment: .leading, spacing: 12) {
+    VStack(alignment: .leading, spacing: 9) {
       Toggle("Автокоррекция при открытии", isOn: $s.automatic).toggleStyle(.switch).controlSize(
         .small)
       Text("Профиль").font(.title3.bold())
@@ -88,6 +88,12 @@ struct Panel: View {
       control("Контраст", $s.grade.contrast)
       control("Детали", $s.grade.detail)
       control("Экспозиция", $s.grade.exposure, -1)
+      Divider()
+      StampPicker(s: s)
+      Picker("Сжатие", selection: $s.hevc) {
+        Text("HEVC · компактно").tag(true)
+        Text("H.264 · совместимость").tag(false)
+      }
       Spacer(minLength: 0)
     }.padding(20).frame(width: 290).disabled(s.progress != nil || s.analyzing)
   }
@@ -202,7 +208,9 @@ struct Editor: View {
         s.receiveDrop(items)
         return true
       }
-      .sheet(isPresented: $s.editingReel) { MontageSheet(s: s) }
+      .sheet(isPresented: $s.editingReel) {
+        MontageSheet(s: s).interactiveDismissDisabled(s.analyzing)
+      }
       .alert(
         "AquaLens", isPresented: Binding(get: { s.error != nil }, set: { if !$0 { s.error = nil } })
       ) {

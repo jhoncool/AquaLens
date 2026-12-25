@@ -3,6 +3,7 @@ import AppKit
 import CoreImage
 
 struct Grade: Equatable, Codable {
+  var stamp: String? = nil
   var amount: Double = 1
   var warmth: Double = 0
   var water: Double = 0
@@ -48,9 +49,35 @@ final class Engine: @unchecked Sendable {
           return vec4(clamp(mix(p.rgb,c,amount),0.0,1.0),p.a);
       }
       """)
-  func filter(_ img: CIImage, _ g: Grade, _ split: Double = 0) -> CIImage {
-    let rect = img.extent
-    if g.amount == 0 || split >= 1 { return img }
+  func hideStamp(_ image: CIImage, _ mode: String?) -> CIImage {
+    let rect = image.extent
+    if mode == "crop" {
+      // У SJCAM штамп занимает нижние 4,3 %. В Core Image ось Y направлена вверх.
+      let window = CGRect(
+        x: rect.minX + rect.width * 0.025, y: rect.minY + rect.height * 0.05,
+        width: rect.width * 0.95, height: rect.height * 0.95)
+      return image.cropped(to: window).clampedToExtent()
+        .transformed(by: CGAffineTransform(translationX: -window.minX, y: -window.minY))
+        .transformed(by: CGAffineTransform(scaleX: 1 / 0.95, y: 1 / 0.95))
+        .transformed(by: CGAffineTransform(translationX: rect.minX, y: rect.minY)).cropped(to: rect)
+    }
+    guard mode == "blur" else { return image }
+    let area = CGRect(
+      x: rect.minX + rect.width * 0.705, y: rect.minY - rect.height * 0.012,
+      width: rect.width * 0.295, height: rect.height * 0.063)
+    let mask = CIImage(color: .white).cropped(to: area).composited(over: CIImage(color: .black))
+      .applyingGaussianBlur(sigma: rect.height * 0.003).cropped(to: rect)
+    let blurred = image.clampedToExtent().applyingGaussianBlur(sigma: rect.height * 0.013)
+      .cropped(to: rect)
+    return blurred.applyingFilter(
+      "CIBlendWithMask",
+      parameters: [kCIInputBackgroundImageKey: image, kCIInputMaskImageKey: mask])
+  }
+  func filter(_ source: CIImage, _ g: Grade, _ split: Double = 0) -> CIImage {
+    if split >= 1 { return source }
+    let rect = source.extent
+    let img = hideStamp(source, g.stamp)
+    if g.amount == 0 { return img }
     let scale = max(rect.width, rect.height) / 960
     let cl = img.clampedToExtent()
     let avg = cl.applyingGaussianBlur(sigma: scale * 2.4).cropped(to: rect)
@@ -62,7 +89,11 @@ final class Engine: @unchecked Sendable {
         rect.width,
       ])!
   }
-  func composition(_ asset: AVAsset, state: @escaping @Sendable () -> (Grade, Double))
+  func composition(
+    _ asset: AVAsset,
+    local: (@Sendable (CIImage, Double) -> CIImage)? = nil,
+    state: @escaping @Sendable () -> (Grade, Double)
+  )
     -> AVVideoComposition
   {
     let ctx = context
@@ -70,7 +101,9 @@ final class Engine: @unchecked Sendable {
       asset: asset,
       applyingCIFiltersWithHandler: { [self] request in
         let (grade, split) = state()
-        request.finish(with: filter(request.sourceImage, grade, split), context: ctx)
+        let corrected = filter(request.sourceImage, grade, split)
+        request.finish(
+          with: local?(corrected, request.compositionTime.seconds) ?? corrected, context: ctx)
       })
     if let t = asset.tracks(withMediaType: .video).first, t.minFrameDuration.isNumeric,
       t.minFrameDuration.seconds > 0

@@ -48,28 +48,52 @@ def analyze(file,duration,options=None):
     else:
         prompt+=' Обычная цветокоррекция. Верни только настройки цвета и reason.'
     skill=(here/'underwater-grade/SKILL.md').read_text()
+    return ask(skill, prompt, [sheet], parse_grade)
+
+
+def parse_grade(d):
+    if d.get('profile') not in ('deep','medium','shallow'):
+        return None
+    bounds=dict(amount=(0,100),warmth=(-50,50),water=(-50,50),contrast=(0,90),detail=(0,60),exposure=(-40,40))
+    if not all(type(d.get(k)) in (int,float) and lo<=d[k]<=hi for k,(lo,hi) in bounds.items()):
+        return None
+    return dict(picks=d.get('picks',[]),profile=d['profile'],reason=str(d.get('reason',''))[:180],**{k:d[k]/100 for k in bounds})
+
+
+def ask(skill, prompt, sheets, parse, timeout=180):
+    """Один локальный вызов. Исходники и имена файлов остаются у приложения."""
     with tempfile.TemporaryDirectory(prefix='aqualens-') as folder:
-        image=Path(folder)/'frames.jpg'
-        sheet.save(image,quality=92)
-        cmd=[root/'llm/bin/python',root/'start.py','--print','--no-session','--no-tools','--no-extensions','--no-mcp','--no-context-files','--no-skills','--no-prompt-templates','--thinking','off','--system-prompt',skill,'@'+str(image),prompt]
+        images=[]
+        for i, sheet in enumerate(sheets):
+            image=Path(folder)/f'frames-{i}.jpg'
+            sheet.save(image,quality=92)
+            images.append('@'+str(image))
+        cmd=[root/'llm/bin/python',root/'start.py','--print','--no-session','--no-tools','--no-extensions','--no-mcp','--no-context-files','--no-skills','--no-prompt-templates','--thinking','off','--system-prompt',skill,*images,prompt]
         proc=sp.Popen(cmd,stdin=sp.DEVNULL,stdout=sp.PIPE,stderr=sp.PIPE,text=True,start_new_session=True)
         try:
-            out,err=proc.communicate(timeout=180)
+            out,err=proc.communicate(timeout=timeout)
         except (sp.TimeoutExpired, SystemExit, KeyboardInterrupt):
             # Останавливаем свой процесс запуска. Он сам освобождает только свой сервер.
             if proc.poll() is None:
                 proc.terminate()
                 proc.wait(timeout=65)
             raise
+        if proc.returncode:
+            raise RuntimeError("Локальный агент не смог завершить анализ")
+        decoder=json.JSONDecoder()
         for idx in reversed(range(len(out))):
             if out[idx]=='{':
-                try: d=json.JSONDecoder().raw_decode(out[idx:])[0]
-                except ValueError: continue
-                if d.get('profile') not in ('deep','medium','shallow'):continue
-                bounds=dict(amount=(0,100),warmth=(-50,50),water=(-50,50),contrast=(0,90),detail=(0,60),exposure=(-40,40))
-                if not all(type(d.get(k)) in (int,float) and lo<=d[k]<=hi for k,(lo,hi) in bounds.items()):continue
-                return dict(picks=d.get('picks',[]) if options else [],profile=d['profile'],reason=str(d.get('reason',''))[:180],**{k:d[k]/100 for k in bounds})
-        raise ValueError((err+out)[-650:])
+                try:
+                    d=decoder.raw_decode(out[idx:])[0]
+                except ValueError:
+                    continue
+                if isinstance(d, dict):
+                    result=parse(d)
+                    if result is not None:
+                        return result
+        raise ValueError("Не удалось прочитать ответ агента")
+
+
 if __name__=='__main__':
     signal.signal(signal.SIGTERM, stop_processing)
     print(json.dumps(analyze(sys.argv[1],float(sys.argv[2])),ensure_ascii=False))

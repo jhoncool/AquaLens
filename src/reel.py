@@ -138,7 +138,12 @@ def plan(inputs, moments, settings):
 
 def render(inputs, chosen, out, trim, settings):
     ff = [root/"video/bin/ffmpeg", "-v", "error", "-nostdin", "-n"]
-    sound = settings["sound"] and settings["mode"] != "photos"
+    sound = settings["sound"] and any(
+        not c.moment.photo and inputs[c.moment.source]["audio"] for c in chosen)
+    hevc = settings.get("codec") == "hevc"
+    encoder = (["-c:v", "libx265", "-crf", "20", "-preset", "fast", "-tag:v", "hvc1",
+                "-x265-params", "log-level=error:pools=6"] if hevc else
+               ["-c:v", "libx264", "-crf", "17", "-preset", "fast"])
     with tempfile.TemporaryDirectory(prefix="aquacut-") as folder:
         base = Path(folder)
         parts = []
@@ -148,12 +153,12 @@ def render(inputs, chosen, out, trim, settings):
             last = k == len(chosen)-1
             name = "стоп-кадр" if m.photo else "видео"
             report(f"Монтаж {k+1} из {len(chosen)} · {name}")
-            src = base/f"cut{k}.mp4"
+            src = base/f"cut{k}.mov"
             sp.run([trim, item["path"], src, str(shot.start), str(shot.span),
-                    json.dumps(m.grade)], check=True, timeout=240)
+                    json.dumps(dict(m.grade, stamp=settings.get("stamp", "crop")))], check=True, timeout=240)
             frames = shot.frames
             length = frames/FPS
-            vf = ("scale=1920:1080:force_original_aspect_ratio=decrease:force_divisible_by=2,"
+            vf = ("scale=1920:1080:flags=lanczos:force_original_aspect_ratio=decrease:force_divisible_by=2,"
                   "pad=1920:1080:(ow-iw)/2:(oh-ih)/2,setsar=1,setpts=PTS-STARTPTS,fps=30,format=yuv420p")
             if m.photo:
                 vf += ",trim=end_frame=1"
@@ -169,16 +174,17 @@ def render(inputs, chosen, out, trim, settings):
             # Звук кодируем в AAC один раз, чтобы стыки не накапливали задержку.
             sp.run(ff+["-i", src, "-f", "lavfi", "-i", "anullsrc=r=48000:cl=stereo",
                        "-map", "0:v:0", "-map", audio, "-vf", vf, "-af", af,
-                       "-c:v", "libx264", "-crf", "17", "-preset", "veryfast",
+                       *encoder, "-color_primaries", "bt709", "-color_trc", "bt709", "-colorspace", "bt709",
                        "-c:a", "pcm_s16le", "-ar", "48000", "-ac", "2", part],
                    check=True, timeout=180)
+            src.unlink()
             parts.append("file "+part.name)
         listing = base/"list.txt"
         listing.write_text("\n".join(parts)+"\n")
         report("Сохранение готового ролика…")
         audio_args = ["-c:a", "aac"] if sound else ["-an"]
         sp.run(ff+["-f", "concat", "-safe", "1", "-i", listing, "-c:v", "copy"] +
-               audio_args+["-movflags", "+faststart", out], check=True, timeout=120)
+               audio_args+(["-tag:v", "hvc1"] if hevc else [])+["-movflags", "+faststart", out], check=True, timeout=120)
 
 
 if __name__ == "__main__":
