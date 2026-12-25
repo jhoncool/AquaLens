@@ -6,11 +6,38 @@ struct CutInfo: Decodable {
   let zones: ZoneGuide?
 }
 
+struct Actor: Codable, Equatable {
+  let name: String
+  let box: [Double]
+  var palette, accent: String
+  var confidence: Int
+  var strength: Double
+
+  static let palettes = ["natural", "silver", "amber", "olive", "red", "blue", "teal", "violet"]
+  var tint: CIVector {
+    let weight = Double(confidence) / 100
+    func hue(_ r: Double, _ g: Double, _ b: Double, _ saturation: Double = 1) -> CIVector {
+      CIVector(x: weight * r, y: weight * g, z: weight * b, w: saturation)
+    }
+    switch palette {
+    case "amber": return hue(0.019, 0.010, -0.009)
+    case "olive": return hue(-0.009, 0.015, -0.008)
+    case "red": return hue(0.033, -0.019, -0.004)
+    case "teal": return hue(-0.008, 0.022, 0.005)
+    case "blue": return hue(-0.008, -0.004, 0.025)
+    case "violet": return hue(0.032, -0.010, 0.025)
+    case "silver": return hue(0, 0, 0, 0.23)
+    default: return hue(0, 0, 0)
+    }
+  }
+}
+
 struct ZoneGuide: Decodable {
   let focus: String
   let accent: String?
   let box, reef: [Double]
   let center, subjectPower, reefPower: Double
+  var actors: [Actor]? = nil
 
   func rect(_ v: [Double]) -> CGRect? {
     guard v.count == 4, v.allSatisfy({ (0...1).contains($0) }),
@@ -38,7 +65,8 @@ final class ZoneTrack: @unchecked Sendable {
   }
 
   let guide: ZoneGuide
-  let samples: [Sample]
+  let tracks: [[Sample]]
+  var samples: [Sample] { tracks[0] }
   static let black = CIImage(color: .black).cropped(to: CGRect(x: 0, y: 0, width: 1, height: 1))
 
   // Запрос Vision использует координаты от нижнего левого угла. Все области
@@ -106,24 +134,27 @@ final class ZoneTrack: @unchecked Sendable {
     let step = g.focus == "single" ? 0.20 : 0.35
     let last = start + max(0, span - 1.0 / 30)
     let anchor = min(last, max(start, g.center))
-    var values: [Sample] = []
+    // Один декодер и один запрос сегментации на момент для всех участников.
+    let extra = g.focus == "single" ? Array((g.actors ?? []).dropFirst().prefix(2)) : []
+    let boxes = [box] + extra.map { g.rect($0.box) }
+    var values = Array(repeating: [Sample](), count: boxes.count)
     // Начинаем с размеченного кадра и независимо отслеживаем в обе стороны.
     for direction in [1.0, -1.0] {
-      let animal = Follower(box)
+      let animals = boxes.map(Follower.init)
       let bottom = Follower(reef)
       let distance = direction > 0 ? last - anchor : anchor - start
       let count = max(0, Int(ceil(distance / step)))
-      var previous: CGRect?
-      var lastHit = anchor
+      var previous = [CGRect?](repeating: nil, count: boxes.count)
+      var lastHit = [Double](repeating: anchor, count: boxes.count)
       for i in 0...count {
         if Task.isCancelled { return nil }
         let t = anchor + direction * min(Double(i) * step, distance)
-        let point: Sample? = autoreleasepool {
+        autoreleasepool {
           var actual = CMTime.zero
           guard
             let frame = try? gen.copyCGImage(
               at: CMTime(seconds: t, preferredTimescale: 60000), actualTime: &actual)
-          else { return nil }
+          else { return }
           let at = actual.seconds.isFinite ? actual.seconds : t
           let ci = CIImage(cgImage: frame)
           let engine = Engine.shared
@@ -131,40 +162,63 @@ final class ZoneTrack: @unchecked Sendable {
           guard
             let rgb = engine.context.createCGImage(
               input, from: ci.extent, format: .RGBA8, colorSpace: engine.space)
-          else { return nil }
-          animal?.update(rgb)
+          else { return }
           bottom?.update(rgb)
           if i == 0 && direction < 0 {
-            previous = values.first?.contour
-            if let previous { animal?.anchor(previous) }
-            return nil
-          }
-          var outline: Outline?
-          if g.focus == "single", let animal {
-            if abs(at - lastHit) > 0.65 { previous = nil }
-            outline = Self.foreground(rgb, animal.rect, previous)
-            if let outline {
-              if i == 0 { animal.anchor(outline.bounds) }
-              previous = outline.bounds
-              lastHit = at
-              animal.certainty = min(1, animal.certainty + 0.5)
+            for j in animals.indices {
+              animals[j]?.update(rgb)
+              previous[j] = values[j].first?.contour
+              if let bounds = previous[j] { animals[j]?.anchor(bounds) }
             }
+            return
           }
-          return Sample(
-            at: at, rect: animal?.rect, reef: bottom?.rect, mask: outline?.mask,
-            contour: outline?.bounds, certainty: animal?.certainty ?? 0)
+          let foreground = g.focus == "single" && box != nil ? Foreground(rgb) : nil
+          var used = Set<Int>()
+          for j in animals.indices {
+            let animal = animals[j]
+            animal?.update(rgb)
+            var outline: Outline?
+            if let foreground, let animal {
+              if abs(at - lastHit[j]) > 0.65 { previous[j] = nil }
+              outline = Self.foreground(
+                foreground, animal.rect, previous[j], &used,
+                allowIsolated: animals.count == 1)
+              if let outline {
+                if i == 0 { animal.anchor(outline.bounds) }
+                previous[j] = outline.bounds
+                lastHit[j] = at
+                animal.certainty = min(1, animal.certainty + 0.5)
+              }
+            }
+            values[j].append(
+              Sample(
+                at: at, rect: animal?.rect, reef: bottom?.rect, mask: outline?.mask,
+                contour: outline?.bounds, certainty: animal?.certainty ?? 0))
+          }
         }
-        if let point { values.append(point) }
       }
     }
-    guard !values.isEmpty else { return nil }
-    samples = values.sorted { $0.at < $1.at }
+    guard !values[0].isEmpty else { return nil }
+    tracks = values.map { $0.sorted { $0.at < $1.at } }
   }
 
-  private static func foreground(_ rgb: CGImage, _ box: CGRect, _ previous: CGRect?) -> Outline? {
-    let req = VNGenerateForegroundInstanceMaskRequest()
-    let handler = VNImageRequestHandler(cgImage: rgb)
-    guard (try? handler.perform([req])) != nil, let obs = req.results?.first else { return nil }
+  private struct Foreground {
+    let handler: VNImageRequestHandler
+    let observation: VNInstanceMaskObservation
+    init?(_ image: CGImage) {
+      let request = VNGenerateForegroundInstanceMaskRequest()
+      handler = VNImageRequestHandler(cgImage: image)
+      guard (try? handler.perform([request])) != nil, let first = request.results?.first
+      else { return nil }
+      observation = first
+    }
+  }
+
+  private static func foreground(
+    _ frame: Foreground, _ box: CGRect, _ previous: CGRect?,
+    _ used: inout Set<Int>, allowIsolated: Bool
+  ) -> Outline? {
+    let obs = frame.observation
     let buf = obs.instanceMask
     guard CVPixelBufferGetPixelFormatType(buf) == kCVPixelFormatType_OneComponent8 else {
       return nil
@@ -207,7 +261,7 @@ final class ZoneTrack: @unchecked Sendable {
     var score = 0.0
     let boxSize = max(1, (xmax - xmin) * (ymax - ymin))
     let small = Double(boxSize) / Double(w * h) < 0.15
-    for id in obs.allInstances where id > 0 && id < 256 && size[id] > 0 {
+    for id in obs.allInstances where !used.contains(id) && id > 0 && id < 256 && size[id] > 0 {
       let bounds = CGRect(
         x: Double(minX[id]) / Double(w), y: Double(minY[id]) / Double(h),
         width: Double(maxX[id] - minX[id]) / Double(w),
@@ -225,10 +279,11 @@ final class ZoneTrack: @unchecked Sendable {
       }
       let area = Double(size[id]) / Double(w * h)
       let near = hypot(bounds.midX - box.midX, bounds.midY - box.midY)
-      // Для одной хорошо различимой фигуры допускаем ошибку разметки Qwen.
+      // Для одной хорошо различимой фигуры допускаем ошибку разметки агента.
       // На малой области такое послабление часто выбирает целый риф вместо рыбы.
       let isolated =
-        !small && obs.allInstances.count == 1 && area > 0.035 && area < 0.42 && near < 0.50
+        allowIsolated && !small && obs.allInstances.count == 1 && area > 0.035 && area < 0.42
+        && near < 0.50
         && bounds.width < 0.88 && bounds.height < 0.96
       let fits =
         Double(size[id]) <= (small ? 1.5 : 4) * Double(boxSize)
@@ -243,8 +298,9 @@ final class ZoneTrack: @unchecked Sendable {
     }
     guard best > 0,
       let mask = try? obs.generateScaledMaskForImage(
-        forInstances: IndexSet(integer: best), from: handler)
+        forInstances: IndexSet(integer: best), from: frame.handler)
     else { return nil }
+    used.insert(best)
     let ci = CIImage(cvPixelBuffer: mask, options: [.colorSpace: NSNull()])
     return Outline(
       mask: ci.clampedToExtent().applyingGaussianBlur(sigma: 3.8).cropped(to: ci.extent),
@@ -255,7 +311,7 @@ final class ZoneTrack: @unchecked Sendable {
     source: """
       kernel vec4 ocean(__sample p, __sample local, __sample broad, __sample left, __sample right,
           vec4 roi, vec4 coral, vec2 dims, float fraction, float validity, float single,
-          float strength, float reefPower, float accent, float mini) {
+          float strength, float reefPower, float accent, float mini, vec4 tint, __sample under) {
         vec2 uv=destCoord()/dims;
         uv.y=1.0-uv.y;
         vec2 sd=min(uv-roi.xy,roi.zw-uv);
@@ -286,20 +342,42 @@ final class ZoneTrack: @unchecked Sendable {
         float cool=max(0.0,-accent);
         vec3 hue=vec3(0.011,0.003,-0.009)
             + warm*vec3(0.071,0.026,-0.072) + cool*vec3(-0.020,0.005,0.025);
-        vec3 shape=chroma*0.60*room + hue*room + vec3(0.022+edge*0.46);
+        vec3 shape=chroma*0.60*room*tint.w + hue*room + vec3(0.022+edge*0.46);
+        shape+=tint.rgb*room*smoothstep(0.02,0.16,sat);
         shape+=mini*gold*max(accent,0.0)*vec3(0.22,-0.045,0.0);
         // Keep bright, pale markings from turning cyan when the red channel is lost.
         float pale=smoothstep(0.33,0.80,y)*smoothstep(0.03,0.24,p.b-p.r);
         shape-=pale*chroma*0.99*max(accent,0.0);
         vec3 change=subject*shape;
         change+=reef*(chroma*0.36*room+vec3(0.016,0.005,-0.013)*room+vec3(edge*0.42));
-        return vec4(clamp(p.rgb+visible*change,0.0,1.0),p.a);
+        // All actors are graded from the same base. Do not stack their tints on overlap.
+        float coverage=clamp(mask*min(1.0,strength*4.0),0.0,1.0);
+        return vec4(clamp(mix(under.rgb,p.rgb,coverage)+visible*change,0.0,1.0),p.a);
       }
       """)
 
   func apply(
     _ image: CIImage, _ time: Double, subject: Double? = nil,
-    reef: Double? = nil, tone: String? = nil
+    reef: Double? = nil, tone: String? = nil, actors: [Actor]? = nil
+  ) -> CIImage {
+    let cast = actors ?? guide.actors ?? []
+    var result = image
+    for j in tracks.indices.reversed() {
+      let actor = cast.indices.contains(j) ? cast[j] : nil
+      let power = (subject ?? guide.subjectPower) * (actor?.strength ?? 1)
+      let bottom = j == tracks.count - 1 ? (reef ?? guide.reefPower) : 0
+      let accent = j == 0 ? (tone ?? actor?.accent ?? guide.accent) : actor?.accent
+      if power > 0 || bottom > 0 {
+        result = layer(image, time, result, tracks[j], power, bottom, accent, actor)
+      }
+    }
+    return result
+  }
+
+  private func layer(
+    _ image: CIImage, _ time: Double, _ under: CIImage,
+    _ samples: [Sample], _ subject: Double, _ reef: Double,
+    _ hue: String?, _ actor: Actor?
   ) -> CIImage {
     let rect = image.extent
     let index = samples.firstIndex { $0.at >= time } ?? samples.count - 1
@@ -348,18 +426,17 @@ final class ZoneTrack: @unchecked Sendable {
     let scale = max(rect.width, rect.height) / 960
     let confidence = a.certainty * (1 - f) + b.certainty * f
     let valid = (lhs.mask == nil ? 0.0 : 1 - fraction) + (rhs.mask == nil ? 0.0 : fraction)
-    let hue = tone ?? guide.accent
     let accent = hue == "warm" ? 1.0 : hue == "cool" ? -1.0 : 0.0
-    let small = guide.rect(guide.box).map { $0.width * $0.height < 0.15 } ?? false
+    let small = guide.rect(actor?.box ?? guide.box).map { $0.width * $0.height < 0.15 } ?? false
     let args: [Any] = [
       image, cl.applyingGaussianBlur(sigma: scale * 1.6).cropped(to: rect),
       cl.applyingGaussianBlur(sigma: scale * 6).cropped(to: rect), fit(lhs, rhs, fraction),
       fit(rhs, lhs, 1 - fraction),
       vector(focus), vector(lerp(a.reef, b.reef)), CIVector(x: rect.width, y: rect.height),
       fraction, valid, guide.focus == "single" ? 1.0 : 0.0,
-      (subject ?? guide.subjectPower) * confidence,
-      reef ?? guide.reefPower, accent, small ? 1.0 : 0.0,
+      subject * confidence, reef, accent, small ? 1.0 : 0.0,
+      actor?.tint ?? CIVector(x: 0, y: 0, z: 0, w: 1), under,
     ]
-    return Self.kernel?.apply(extent: rect, arguments: args) ?? image
+    return Self.kernel?.apply(extent: rect, arguments: args) ?? under
   }
 }

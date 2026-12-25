@@ -43,6 +43,32 @@ struct Viewer: View {
     }.background(.black)
   }
 }
+struct AgentMenu: View {
+  @ObservedObject var s: Studio
+  var body: some View {
+    Menu {
+      Button {
+        s.chooseAgent(.qwen)
+      } label: {
+        Label("Qwen · локально на Mac", systemImage: "desktopcomputer")
+      }
+      Button {
+        s.chooseAgent(.astra)
+      } label: {
+        Label("GPT-6.3 Astra · Codex CLI", systemImage: "cloud")
+      }
+    } label: {
+      Label(
+        s.agent == .qwen ? "Qwen" : "Astra",
+        systemImage: s.agent == .qwen ? "desktopcomputer" : "cloud")
+    }
+    .fixedSize()
+    .help("Агент для нового анализа. \(s.agent.label). Сохранённый план экспортируется локально.")
+    .accessibilityLabel("Агент для анализа")
+    .accessibilityValue(s.agent.label)
+    .disabled(s.analyzing || s.progress != nil)
+  }
+}
 struct Panel: View {
   @ObservedObject var s: Studio
   func control(_ name: String, _ val: Binding<Double>, _ low: Double = 0) -> some View {
@@ -57,9 +83,21 @@ struct Panel: View {
     }
   }
   var body: some View {
-    VStack(alignment: .leading, spacing: 9) {
-      Toggle("Автокоррекция при открытии", isOn: $s.automatic).toggleStyle(.switch).controlSize(
-        .small)
+    VStack(alignment: .leading, spacing: 7) {
+      if s.agent == .qwen {
+        Toggle("Автокоррекция при открытии", isOn: $s.automatic).toggleStyle(.switch).controlSize(
+          .small)
+      } else {
+        Label("Astra · анализ по запросу", systemImage: "cloud").foregroundStyle(aqua)
+      }
+      HStack {
+        Button(action: s.analyze) { Label("Автокоррекция", systemImage: "sparkles") }
+          .disabled(s.url == nil).keyboardShortcut("i")
+          .help("Подобрать параметры в редакторе без сохранения файла")
+        if s.previous != nil {
+          Button("Отменить", action: s.undoPi).buttonStyle(.plain).foregroundStyle(aqua)
+        }
+      }
       Text("Профиль").font(.title3.bold())
       ForEach(Profile.allCases, id: \.self) { p in
         Button {
@@ -70,10 +108,12 @@ struct Panel: View {
             Text(p.rawValue)
             Spacer()
             if s.profile == p { Image(systemName: "checkmark") }
-          }.padding(9).foregroundStyle(s.profile == p ? aqua : .white)
-            .background(
-              s.profile == p ? aqua.opacity(0.15) : .white.opacity(0.045),
-              in: RoundedRectangle(cornerRadius: 8))
+          }.padding(.horizontal, 9).padding(.vertical, 7).foregroundStyle(
+            s.profile == p ? aqua : .white
+          )
+          .background(
+            s.profile == p ? aqua.opacity(0.15) : .white.opacity(0.045),
+            in: RoundedRectangle(cornerRadius: 8))
         }.buttonStyle(.plain)
       }
       Divider()
@@ -99,7 +139,8 @@ struct Panel: View {
         Text("H.264 · совместимость").tag(false)
       }
       Spacer(minLength: 0)
-    }.padding(20).frame(width: 290).disabled(s.progress != nil || s.analyzing)
+    }.padding(.horizontal, 20).padding(.vertical, 12).frame(width: 290).disabled(
+      s.progress != nil || s.analyzing)
   }
 }
 struct Editor: View {
@@ -128,11 +169,15 @@ struct Editor: View {
     }.buttonStyle(.plain).monospacedDigit().padding(18)
   }
   var header: some View {
-    HStack(spacing: 14) {
+    HStack(spacing: 10) {
       Image(systemName: "water.waves").foregroundStyle(aqua).font(.title)
       Text("AquaLens").font(.title2.bold())
       Spacer()
       if !s.analyzing && s.progress == nil {
+        AgentMenu(s: s)
+        Button(action: s.onlyColor) { Label("Только цвет…", systemImage: "wand.and.stars") }
+          .keyboardShortcut("i", modifiers: [.command, .shift])
+          .help("Автокоррекция всей записи в отдельный MP4. Сохраняются звук и кадрирование.")
         Button(action: s.montage) { Label("Автомонтаж", systemImage: "film.stack") }
           .keyboardShortcut("m", modifiers: [.command, .shift])
       }
@@ -140,11 +185,6 @@ struct Editor: View {
         ProgressView().controlSize(.small)
         Text(s.stage).lineLimit(1).truncationMode(.middle)
         Button("Отменить", action: s.stopAgent).disabled(s.stopping)
-      } else if s.progress == nil {
-        if s.previous != nil { Button("Отменить авто", action: s.undoPi) }
-        Button(action: s.analyze) { Label("Автокоррекция", systemImage: "sparkles") }.disabled(
-          s.url == nil || s.progress != nil
-        ).keyboardShortcut("i")
       }
       if let p = s.progress {
         ProgressView(value: p).frame(width: 140)
@@ -241,6 +281,8 @@ struct Editor: View {
     file.addItem(withTitle: "Автокоррекция", action: #selector(analyze), keyEquivalent: "i")
       .target =
       self
+    file.addItem(withTitle: "Только цвет…", action: #selector(onlyColor), keyEquivalent: "I")
+      .target = self
     file.addItem(withTitle: "Автомонтаж…", action: #selector(montage), keyEquivalent: "M").target =
       self
     file.addItem(withTitle: "Экспорт…", action: #selector(save), keyEquivalent: "s").target = self
@@ -276,6 +318,7 @@ struct Editor: View {
   }
   @objc func choose() { studio.choose() }
   @objc func analyze() { studio.analyze() }
+  @objc func onlyColor() { studio.onlyColor() }
   @objc func montage() { studio.montage() }
   @objc func save() { studio.save() }
   func applicationShouldTerminate(_ sender: NSApplication) -> NSApplication.TerminateReply {

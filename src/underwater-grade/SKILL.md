@@ -20,5 +20,5 @@ Number images from 1 in row order from left to right, top to bottom. Return up t
 
 - For role use open to establish the location, main for a clear encounter or action, and end for a calm closing view after the action. Recommend one end. Keep enough stable footage after that anchor. With only one shot choose end.
 - Use video for action. Use photo only for still detail or when requested. Obey video-only or photo-only mode.
-- Set focus to single for one subject, school for a whole group, reef for coral, water for a wide shot. Mark the subject or group in box and the visible coral in reef. Use [] when absent. Coordinates are [left,top,right,bottom] from 0 to 100 percent relative to each visible image, top-left origin, excluding padding. Ignore the date. Include the whole turtle with shell, head and flippers. Do not mark sand as coral.
-- Set accent to warm for golden, brown or olive markings such as turtle shells or yellow fish, cool for blue or silvery fish and neutral if uncertain or for reef and water.
+- Set focus to single for one subject, school for a whole group, reef for coral, water for a wide shot. Mark the subject or group in box and the visible coral in reef. Use [] when absent. Coordinates are [left,top,right,bottom] from 0 to 100 percent relative to each visible image, top-left origin, excluding padding. Ignore the date. Include the entire visible subject and extremities. Do not mark sand as coral.
+- Set accent to warm for visible golden, brown or olive markings, cool for blue or silvery fish and neutral if uncertain or for reef and water.

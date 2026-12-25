@@ -7,10 +7,11 @@ struct PreviewSelection: Identifiable {
   let url: URL
 }
 
-// Смотрим сам исходник в диапазоне плана. Переключение цвета не вызывает Qwen
+// Смотрим сам исходник в диапазоне плана. Переключение цвета не вызывает модель
 // и не требует промежуточного файла или повторного анализа масок.
 @MainActor private final class CutPlayer: ObservableObject {
   let player = AVPlayer()
+  @Published var selectedActor = 0
   @Published var elapsed = 0.0
   @Published var mode = 2
   var resume = false
@@ -33,7 +34,7 @@ struct PreviewSelection: Identifiable {
     player.isMuted = true
     let zones = ZoneGuide(
       focus: cut.focus, accent: cut.accent, box: cut.box, reef: cut.reef, center: cut.center,
-      subjectPower: 1, reefPower: 1)
+      subjectPower: 1, reefPower: 1, actors: cut.actors)
     let job = Task.detached(priority: .userInitiated) {
       ZoneTrack(AVURLAsset(url: url), cut.start, cut.span, grade, zones)
     }
@@ -71,13 +72,17 @@ struct PreviewSelection: Identifiable {
     ready = true
   }
 
-  func update(_ grade: Grade, stamp: String, subject: Double, reef: Double, tone: String) {
+  func update(
+    _ grade: Grade, stamp: String, subject: Double, reef: Double, tone: String,
+    actors: [Actor]? = nil
+  ) {
     guard let item = player.currentItem else { return }
     let zones = subject > 0 || reef > 0 ? layer : nil
     item.videoComposition = Engine.shared.composition(
       item.asset,
       local: { image, time in
-        let result = zones?.apply(image, time, subject: subject, reef: reef, tone: tone)
+        let result = zones?.apply(
+          image, time, subject: subject, reef: reef, tone: tone, actors: actors)
         return Engine.shared.hideStamp(result ?? image, stamp)
       }
     ) { (grade, 0) }
@@ -129,6 +134,39 @@ struct CutPreview: View {
     if !s.reel.adaptive { value.curve = nil }
     return value
   }
+  private var actors: [Actor] {
+    guard let plan = s.proposal, plan.shots.indices.contains(index) else { return [] }
+    return plan.shots[index].actors ?? []
+  }
+  private var palette: Binding<String> {
+    Binding(
+      get: {
+        actors.indices.contains(video.selectedActor)
+          ? actors[video.selectedActor].palette : "natural"
+      },
+      set: { value in
+        guard actors.indices.contains(video.selectedActor) else { return }
+        var cast = actors
+        cast[video.selectedActor].palette = value
+        cast[video.selectedActor].accent =
+          ["amber", "olive", "red"].contains(value)
+          ? "warm"
+          : ["teal", "blue", "violet"].contains(value) ? "cool" : "neutral"
+        cast[video.selectedActor].confidence = 100
+        s.proposal?.shots[index].actors = cast
+        s.proposal?.shots[index].accent = cast[0].accent
+      })
+  }
+  private var actorPower: Binding<Double> {
+    Binding(
+      get: {
+        actors.indices.contains(video.selectedActor) ? actors[video.selectedActor].strength : 0
+      },
+      set: { value in
+        guard actors.indices.contains(video.selectedActor) else { return }
+        s.proposal?.shots[index].actors?[video.selectedActor].strength = value
+      })
+  }
   private var tone: Binding<String> {
     Binding(
       get: {
@@ -145,7 +183,7 @@ struct CutPreview: View {
     video.update(
       mode == 0 ? Grade(amount: 0) : grade, stamp: s.stamp,
       subject: zones ? s.reel.subjectPower : 0,
-      reef: zones ? s.reel.reefPower : 0, tone: tone.wrappedValue)
+      reef: zones ? s.reel.reefPower : 0, tone: tone.wrappedValue, actors: actors)
   }
 
   var body: some View {
@@ -203,7 +241,22 @@ struct CutPreview: View {
           )
       }
       HStack {
-        if !cut.box.isEmpty {
+        if !actors.isEmpty {
+          HStack(spacing: 12) {
+            Picker("Герой", selection: $video.selectedActor) {
+              ForEach(actors.indices, id: \.self) { i in
+                Text(actors[i].name).lineLimit(1).tag(i)
+              }
+            }.frame(width: 196)
+            Picker("Оттенок", selection: palette) {
+              ForEach(Actor.palettes, id: \.self) { value in
+                Text(Actor.title(value)).tag(value)
+              }
+            }.frame(width: 178)
+            power("Сила", actorPower, aqua).frame(width: 172)
+          }.disabled(!s.reel.zones || mode != 2)
+            .help("Эти настройки влияют на выбранного героя только в этой сцене.")
+        } else if !cut.box.isEmpty {
           Picker("Оттенок героя", selection: tone) {
             Text("Тёплый").tag("warm")
             Text("Нейтральный").tag("neutral")
@@ -226,6 +279,7 @@ struct CutPreview: View {
         refresh()
       }
       .onChange(of: mode) { _, _ in refresh() }
+      .onChange(of: actors) { _, _ in refresh() }
       .onChange(of: tone.wrappedValue) { _, _ in refresh() }
       .onChange(of: s.reel) { _, _ in refresh() }
       .onDisappear { video.close() }

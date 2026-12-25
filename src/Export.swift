@@ -36,3 +36,12 @@ func commitMovie(_ tmp: URL, _ final: URL) throws {
     try fm.moveItem(at: tmp, to: final)
   }
 }
+
+func sameFile(_ source: URL, _ target: URL) -> Bool {
+  let a = source.resolvingSymlinksInPath().standardizedFileURL
+  let b = target.resolvingSymlinksInPath().standardizedFileURL
+  if a == b { return true }
+  let id = try? a.resourceValues(forKeys: [.fileResourceIdentifierKey]).fileResourceIdentifier
+  let other = try? b.resourceValues(forKeys: [.fileResourceIdentifierKey]).fileResourceIdentifier
+  return id?.isEqual(other) == true
+}
