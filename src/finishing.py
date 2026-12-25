@@ -65,6 +65,30 @@ def instructions(reply, key, allowed):
     return (found, caption(reply.get('note'), '', 180))
 
 
+def review_batches(session, rows, data, key, allowed, **context):
+    """Между группами оставляем соседнюю сцену видимой, решение применяем один раз."""
+    decisions, notes = {}, []
+    batch = 16
+    total = len(rows)
+    for first in range(0, total, batch):
+        end = min(first+batch, total)
+        lo, hi = max(0, first-1), min(end+1, total)
+        payload = dict(context, shots=data[lo:hi])
+        if total > batch:
+            session.progress(f'Проверка сцен {first+1}–{end} из {total}')
+            payload.update(firstShot=first+1, lastShot=end, totalShots=total)
+        ids = {i:allowed[i] for i in range(first+1, end+1)}
+        result = session.review(payload, rowsheets(rows[lo:hi], 160, 90, 9),
+                                lambda d: instructions(d, key, ids), first+1, end, total)
+        if result is None:
+            continue
+        part, note = result
+        decisions.update(part)
+        if note and note not in notes:
+            notes.append(note)
+    return decisions, ' '.join(notes)[:300]
+
+
 def edit(inputs, session, plan, stats, trim):
     session.begin(4)
     shots = plan['shots']
@@ -84,15 +108,15 @@ def edit(inputs, session, plan, stats, trim):
             rows.append((f"Shot {i+1}   {s['frames']/FPS:.1f}s   {'still' if s['photo'] else '1x'}",
                          views if len(views) == 7 else views*7))
     session.progress('Сравнение начала, конца и стыков')
-    decisions, _ = session.consult(dict(shots=data, fps=FPS, preferSteady=session.options.get('calm', True)),
-                                   rowsheets(rows, 160, 90, 9),
-                                   lambda d: instructions(d, 'edits', allowed))
+    decisions, _ = review_batches(session, rows, data, 'edits', allowed, fps=FPS,
+                                  preferSteady=session.options.get('calm', True))
     count = 0
     for i, row in decisions.items():
         if row['action'] != 'keep':
             tighten(shots[i-1], allowed[i][row['action']])
             count += 1
-    session.finish(f'Скорость 1×. Уточнены границы сцен — {count} из {len(shots)}.')
+    coverage = '' if session.reviewed == len(shots) else f' Проверено сцен — {session.reviewed}.'
+    session.finish(f'Скорость 1×. Уточнены границы сцен — {count} из {len(shots)}.' + coverage)
 
 
 def draft(inputs, session, plan, trim, folder):
@@ -149,13 +173,25 @@ def review_actions(shots, stats, fingerprints):
             actions.append('soften')
         if s['actors']:
             actions.append('reduce')
-        if 1 < i < len(shots) and not s.get('lead') and s['event'] not in (
+        only_view = sum(other['source'] == s['source'] for other in shots) == 1
+        if 1 < i < len(shots) and not only_view and not s.get('lead') and s['event'] not in (
                 'Кормление', 'Взаимодействие', 'Появление', 'Преследование'):
             # Для удаления нужны и визуальное совпадение нескольких кадров, и вердикт критика.
             if any(np.abs(fingerprints[i-1]-f).mean() < 6.0 for f in fingerprints[:i-1]):
                 actions.append('remove')
         allowed[i] = actions
     return allowed, trims
+
+
+def soften_grade(grade):
+    """Смягчая контраст, не возвращаем синий оттенок исходника."""
+    blue = grade.get('light', {}).get('blue', 0.)
+    if blue >= .12 and grade['amount'] > .75:
+        grade['contrast'] *= .83
+        grade['detail'] *= .8
+        grade['amount'] *= .97
+    else:
+        grade['amount'] *= .84
 
 
 def critique(inputs, session, plan, stats, trim):
@@ -168,16 +204,14 @@ def critique(inputs, session, plan, stats, trim):
     data = [dict(id=i, allowed=allowed[i], title=s['title'], lead=s.get('lead', False),
                  event=s['event']) for i, s in enumerate(shots, 1)]
     session.progress('Просмотр черновика и проверка замечаний')
-    fixes, note = session.consult(dict(shots=data, ending=plan['ending']),
-                                  rowsheets(rows, 160, 90, 9),
-                                  lambda d: instructions(d, 'fixes', allowed))
+    fixes, note = review_batches(session, rows, data, 'fixes', allowed, ending=plan['ending'])
     changes, keep = [], []
     actions = {'remove': 'убран повтор', 'reduce': 'смягчён акцент', 'soften': 'смягчён цвет',
                'head': 'подрезано начало', 'tail': 'подрезан конец'}
     for i, s in enumerate(shots, 1):
         action = fixes.get(i, {}).get('action', 'keep')
         if action == 'soften':
-            s['grade']['amount'] *= .84
+            soften_grade(s['grade'])
         if action == 'reduce':
             for a in s['actors']:
                 a['strength'] *= .76
@@ -188,6 +222,8 @@ def critique(inputs, session, plan, stats, trim):
         if action != 'remove':
             keep.append(s)
     plan['shots'] = keep
-    session.finish(f'Проверен черновик {SIZE[0]} × {SIZE[1]}, {DRAFT_FPS} кадров/с. Правок {len(changes)}.')
+    coverage = ('Проверен черновик' if session.reviewed == len(shots)
+                else f'Проверено {session.reviewed} из {len(shots)} сцен черновика')
+    session.finish(f'{coverage} {SIZE[0]} × {SIZE[1]}, {DRAFT_FPS} кадров/с. Правок {len(changes)}.')
     plan['review'] = dict(steps=session.steps, note=note, changes=changes, warnings=session.warnings,
                           agent=os.environ.get("AQUALENS_AGENT", "qwen"))

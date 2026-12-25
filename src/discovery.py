@@ -5,13 +5,16 @@ import math
 import numpy as np
 from PIL import Image
 
-from analyze import root
-from boards import array, choice, integer, rowsheets
+from analyze import LocalReplyError, root
+from encounters import MAX_SCENES, encounter_score
+from boards import array, choice, grid, integer, rowsheets
 from director import audio_level, caption
-from survey import Probe, survey, risk
+from reel import box
+from proofs import job, render_proofs
+from survey import Probe, grade_for_interval, survey, risk
 
 BATCH = 48
-MAX_BOARD = 60
+MAX_BOARD = MAX_SCENES
 EVENTS = {
     'appearance': 'Появление', 'feeding': 'Кормление', 'hunt': 'Преследование',
     'interaction': 'Взаимодействие', 'passing': 'Проплыв', 'turn': 'Поворот',
@@ -52,14 +55,25 @@ def validated_events(reply, windows):
         threshold = 85 if kind in ('feeding', 'hunt', 'interaction') else 65
         if confidence < threshold or (temporal and not windows[key].supports_motion()):
             kind = 'observation'
+        focus = choice(row.get('focus'), ('single', 'school', 'reef', 'water'),
+                       'school' if kind == 'school' else 'water')
+        rect = box(row.get('box')) if focus in ('single', 'school') else []
         events[key] = dict(subject=caption(row.get('subject'), 'Подводная сцена', 48),
-                           event=kind, confidence=confidence, score=integer(row.get('score'), 1, 100, 50))
+                           event=kind, confidence=confidence, score=integer(row.get('score'), 1, 100, 50),
+                           focus=focus, box=[round(v*100, 2) for v in rect])
+        # Повтор относится к конкретному наблюдению на том же листе.
+        duplicate = row.get('repeatOf')
+        if type(duplicate) == int and duplicate in windows and duplicate != key:
+            events[key]['repeatOf'] = duplicate
     return events or None
 
 
 def best_ids(samples, events, cap):
     # Сначала оставляем представительство разных записей, затем добираем лучшие события.
-    ordered = sorted(samples, key=lambda k: -events[k]['score'])
+    def score(k):
+        event = events[k]
+        return event['score'] + (20 if event.get('_detail') else 0)
+    ordered = sorted(samples, key=score, reverse=True)
     chosen, seen = [], set()
     for k in ordered:
         src = samples[k][0]
@@ -71,7 +85,113 @@ def best_ids(samples, events, cap):
     return sorted(chosen[:cap])
 
 
-def discover(inputs, session):
+def inspect_windows(session, windows):
+    limit = min(len(windows), max(8, len(windows)//2, len({w.source for w in windows.values()})))
+    rows = [w.row(k) for k, w in windows.items()]
+    data = dict(maxEvents=limit, rapid=[k for k, w in windows.items() if risk(w.point) > .95])
+    try:
+        return session.consult(data, rowsheets(rows), lambda d: validated_events(d, windows))
+    except (LocalReplyError, ValueError):
+        # При слишком длинном ответе делим только текущую группу. Не запускаем
+        # повторное сканирование записей и не подавляем отмену или тайм-аут.
+        if len(windows) <= 12:
+            raise
+        ordered = list(windows.items())
+        mid = len(ordered)//2
+        session.progress('Повторный выбор небольшими группами')
+        return (inspect_windows(session, dict(ordered[:mid])) |
+                inspect_windows(session, dict(ordered[mid:])))
+
+
+def detail_candidates(windows, found, stats):
+    """Опорные кадры для проверки незамеченного объекта в полном разрешении пробы."""
+    covered = {windows[k].source for k, e in found.items()
+               if encounter_score(e, stats[windows[k].source]['_points'], windows[k].point.at)}
+    groups = {}
+    for key, w in windows.items():
+        p = w.point
+        if w.source in covered or p.cut or not 8 <= p.color[3] <= 92:
+            continue
+        spread = p.color[4]-p.color[2]
+        if p.sharpness < .13 or spread < 20:
+            continue
+        near = [a for a in stats[w.source]['_points'] if abs(a.at-p.at) < .6]
+        movement = sum(risk(a) for a in near)/max(1, len(near))
+        if movement > .95:
+            continue
+        quality = min(.55, p.sharpness) + min(.30, spread/200) + .15*p.activity - .18*movement
+        groups.setdefault(w.source, []).append((quality, key))
+    ordered = []
+    for group in groups.values():
+        best, key = max(group)
+        if best < .60:
+            continue
+        # Несколько ракурсов и последний чёткий кадр перед уходом камеры.
+        last = max(k for q, k in group if q >= .40)
+        picks = [key]
+        for _, k in [(0, last)] + sorted(group, reverse=True):
+            if all(abs(windows[k].point.at-windows[i].point.at) >= 1.25 for i in picks):
+                picks.append(k)
+            if len(picks) == 3:
+                break
+        ordered.extend((i, -best, k) for i, k in enumerate(picks))
+    return {k: -score if i == 0 else 0. for i, score, k in sorted(ordered)[:12]}
+
+
+def review_details(inputs, session, stats, windows, found, trim):
+    candidates = detail_candidates(windows, found, stats)
+    if not candidates:
+        return
+    session.progress(f'Повторный просмотр деталей · кадров {len(candidates)}')
+    jobs = []
+    for k in candidates:
+        w = windows[k]
+        at = w.point.at
+        base = dict(amount=.94, warmth=.22, water=.12, contrast=.74, detail=.30, exposure=0.)
+        grade = grade_for_interval(stats[w.source]['_points'], at, .1, base)
+        shot = dict(source=w.source, start=at, span=.1)
+        jobs.append(job(inputs, shot, [at], [dict(grade, amount=0.), grade]))
+    with render_proofs(trim, jobs) as frame:
+        # На сдвоенной пробе модель может измерить рамку от общей ширины листа.
+        # Сетку наносим только на копию. Чистый исходник остаётся слева.
+        rows = [(f'ID {k}    V{windows[k].source+1}   {windows[k].point.at:.2f}s    '
+                 'Original                         Anchor grid, percent',
+                 [frame(i, 0, 0), grid(frame(i, 0, 1))]) for i, k in enumerate(candidates)]
+
+    def validate(d):
+        if d.get('events') == []:
+            return {}
+        return validated_events(d, {k:windows[k] for k in candidates})
+
+    try:
+        confirmed = session.consult(dict(detailReview=True), rowsheets(rows, 480, 270, 4), validate)
+    except (LocalReplyError, ValueError):
+        session.warnings.append('Дополнительная проверка деталей не дала ответа. Сохранён первый отбор.')
+        confirmed = {}
+    for k, event in confirmed.items():
+        if (event['confidence'] >= 68 and event['score'] >= 66 and event.get('box')
+                and event['focus'] in ('single', 'school')):
+            # Два варианта одного кадра не подтверждают действие.
+            event['event'] = 'detail' if event['focus'] == 'single' else 'school'
+            found[k] = event
+    for k, quality in candidates.items():
+        if quality < .8:
+            continue
+        src = windows[k].source
+        if any(windows[n].source == src and encounter_score(e, stats[src]['_points'], windows[n].point.at)
+               for n, e in found.items()):
+            continue
+        # При одинаковой фактуре наличие правдоподобного контура важнее ещё
+        # одного вида дна. Не делаем из слабой подсказки подтверждённую маску.
+        clue = any(windows[n].source == src and e.get('focus') == 'single' and e.get('box')
+                   and e['confidence'] >= 55 and abs(windows[n].point.at-windows[k].point.at) <= 1.25
+                   for n, e in found.items())
+        found[k] = dict(subject='Деталь крупным планом', focus='reef', box=[],
+                        event='detail', confidence=0, score=round(quality*70),
+                        _detail=quality + (.12 if clue else 0.))
+
+
+def discover(inputs, session, trim=None):
     session.begin(1)
     stats, windows, samples, events = [], {}, {}, {}
     count, batches = 0, 0
@@ -79,12 +199,11 @@ def discover(inputs, session):
     def inspect():
         nonlocal batches
         batches += 1
-        session.progress(f'Поиск событий · группа {batches}, моментов {len(windows)}')
-        limit = min(len(windows), max(8, len(windows)//2, len({w.source for w in windows.values()})))
-        rows = [w.row(k) for k, w in windows.items()]
-        found = session.consult(dict(maxEvents=limit, rapid=[k for k, w in windows.items()
-                                                            if risk(w.point) > .95]),
-                                rowsheets(rows), lambda d: validated_events(d, windows))
+        upto = max(w.source for w in windows.values()) + 1
+        session.progress(f'Поиск событий · группа {batches} · запись {upto} из {len(inputs)}')
+        found = inspect_windows(session, windows)
+        if trim is not None and len(inputs) > 1 and not session.options.get('prompt', '').strip():
+            review_details(inputs, session, stats, windows, found, trim)
         # Режиссёр получает и лучший технический кандидат пропущенного файла.
         covered = {windows[k].source for k in found}
         for k, w in sorted(windows.items(), key=lambda v: risk(v[1].point)-v[1].point.sharpness):

@@ -4,12 +4,12 @@ import os
 import signal
 import sys
 
-from analyze import stop_processing
+from analyze import LocalReplyError, stop_processing
 from boards import Session, array, integer
 from director import assemble, caption, contact_sheets
 from discovery import discover, EVENTS
 from reel import box, report
-from survey import risk
+from encounters import balance, fallback_cut, film_limits, priorities, rapid_window
 from colorist import overlaps, colorize
 from finishing import edit, critique
 
@@ -35,15 +35,34 @@ def subjects(cut, default):
 
 def direction(inputs, samples, events, stats, options, reply):
     """Интервалы рассчитывает тот же проверенный планировщик, что и в быстром режиме."""
-    cuts, actors, lookup = [], {}, {}
+    valid = {}
     for row in array(reply.get('cuts')):
+        # На больших листах можно вернуть только ID, используя разметку исследователя.
+        if type(row) == int and row in samples and len(samples) > 16:
+            row = fallback_cut(row, events[row])
         if not isinstance(row, dict):
             continue
-        key = row.get('id')
-        if type(key) != int or key not in samples or key in actors:
-            continue
+        key, seconds = row.get('id'), row.get('seconds')
+        if (type(key) == int and key in samples and key not in valid
+                and type(seconds) in (int, float) and 0 < seconds <= 1e6):
+            valid[key] = row
+    if not valid:
+        return None
+    wanted = priorities(samples, events, stats, options)
+    limit, max_cuts = film_limits(options, len(inputs), wanted)
+    rows = balance(list(valid.values()), samples, events, wanted, reply.get('lead'), max_cuts,
+                   automatic=not options.get('prompt', '').strip())
+    if [r['id'] for r in rows] != list(valid):
+        reply = dict(reply, summary='')
+    cuts, actors, lookup = [], {}, {}
+    for row in rows:
+        key = row['id']
         src, center, _ = samples[key]
-        cast = subjects(row, events[key]['subject'])
+        event = events[key]
+        cast = subjects(row, event['subject'])
+        if (not cast and row.get('focus') == event.get('focus') and event.get('box')
+                and event['confidence'] >= 70):
+            cast = subjects(dict(row, actors=[], box=event['box']), event['subject'])
         # assemble читает прямоугольники в процентах, далее храним доли.
         coords = [v*100 for v in cast[0]['box']] if cast else []
         reef = array(row.get('reef'))
@@ -59,7 +78,7 @@ def direction(inputs, samples, events, stats, options, reply):
     # вернём в начало более надёжный общий план с другой записи.
     selected = [row['id'] for row in cuts]
     used = {samples[k][0] for k in selected}
-    if (not options.get('prompt', '').strip() and len(used) == 1 and len(cuts) < 30
+    if (not options.get('prompt', '').strip() and len(used) == 1 and len(cuts) < max_cuts
             and max(events[k]['confidence'] for k in selected) < 70):
         opening = [k for k, ev in events.items() if samples[k][0] not in used
                    and ev['confidence'] >= 80 and ev['score'] >= 70
@@ -75,8 +94,8 @@ def direction(inputs, samples, events, stats, options, reply):
     # Базу для сравнения колориста уточняем по каждому интервалу независимо.
     grades = {str(i+1): [94, 22, 12, 74, 30, 0] for i in range(len(inputs))}
     try:
-        plan = assemble(inputs, samples, options['seconds'], dict(reply, cuts=cuts, grades=grades),
-                        stats, calm=options.get('calm', True))
+        plan = assemble(inputs, samples, limit, dict(reply, cuts=cuts, grades=grades),
+                        stats, calm=options.get('calm', True), max_cuts=max_cuts)
     except ValueError:
         return None
     keys = []
@@ -101,21 +120,43 @@ def story(inputs, session, samples, events, stats):
     for key, (src, at, _) in samples.items():
         state = stats[src]
         points = state['_points']
-        speed = max((risk(p) for p in points if abs(p.at-at) <= 1.5), default=0.)
         notes.append(dict(id=key, V=src+1, time=round(at, 2), duration=state['duration'],
-                          dB=state['dB'], rapid=bool(speed > .95), **events[key]))
-    data = dict(notes=notes, maxSeconds=session.options['seconds'],
-                preferSteady=session.options.get('calm', True))
+                          dB=state['dB'], rapid=rapid_window(points, at),
+                          **{k:v for k, v in events[key].items() if not k.startswith('_')}))
+    wanted = priorities(samples, events, stats, session.options)
+    seconds, max_cuts = film_limits(session.options, len(inputs), wanted)
+    data = dict(notes=notes, coverageIDs=wanted, maxSeconds=seconds, maxCuts=max_cuts,
+                compact=len(samples) > 16, preferSteady=session.options.get('calm', True))
     session.progress('Выбор главной темы и порядка сцен')
-    plan = session.consult(data, contact_sheets(samples),
-                           lambda d: direction(inputs, samples, events, stats, session.options, d))
-    session.finish(f'Первый выбор — {plan["hero"]}. Сцен в плане {len(plan["shots"])}.')
+    def choose(reply):
+        return direction(inputs, samples, events, stats, session.options, reply)
+
+    try:
+        plan = session.consult(data, contact_sheets(samples), choose)
+    except (LocalReplyError, ValueError):
+        # Только автоматический обзор. Отмена, тайм-аут и пожелания автора не игнорируются.
+        if not wanted:
+            raise
+        keys = sorted(wanted, key=lambda k: samples[k][:2])
+        lead = max(keys, key=lambda k: events[k]['score'])
+        plan = choose(dict(lead=lead, ending='fade', sound=True,
+                           cuts=[fallback_cut(k, events[k]) for k in keys]))
+        if plan is None:
+            raise
+        session.warnings.append('Режиссёр не вернул план. Использованы встречи из отбора исследователя.')
+    used = {s['source'] for s in plan['shots']}
+    detail = f'Главная тема — {plan["hero"]}. Сцен {len(plan["shots"])}, записей {len(used)} из {len(inputs)}.'
+    omitted = [str(i+1) for i in range(len(inputs)) if i not in used]
+    if omitted:
+        detail += ' В план не вошли записи № ' + ', '.join(omitted[:15])
+        detail += '…' if len(omitted) > 15 else '.'
+    session.finish(detail)
     return plan
 
 
 def prepare(inputs, options, trim):
     session = Session(options)
-    samples, events, stats = discover(inputs, session)
+    samples, events, stats = discover(inputs, session, trim)
     plan = story(inputs, session, samples, events, stats)
     colorize(inputs, session, plan, trim)
     edit(inputs, session, plan, stats, trim)

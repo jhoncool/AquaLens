@@ -1,9 +1,8 @@
 """Сравнение реальных вариантов цвета, уточнение областей и проверка палитры."""
 import math
 import numpy as np
-from PIL import ImageDraw, ImageFont
 
-from boards import array, choice, integer, rowsheets
+from boards import array, choice, grid, integer, rowsheets
 from director import caption
 from proofs import job, render_proofs, sample_times
 from reel import box
@@ -13,30 +12,21 @@ PALETTES = ('natural', 'silver', 'amber', 'olive', 'red', 'blue', 'teal', 'viole
 
 
 def alternatives(grade):
-    # Изменения базы сохраняют кривую по времени. A отключает только базу.
+    # При почти потерянном канале ослабляем контраст и резкость отдельно.
+    # Иначе смена мягкого и обычного вариантов возвращает бирюзовый оттенок.
+    light = grade.get('light', {})
+    loss = min(1., max(0., (grade['amount']-.70)/.22)) if 'blue' in light else 0.
+    neutral = loss * (1-.6*light.get('dim', 0)) * (1-.5*light.get('spot', 0))
+    gentle = grade['amount'] * (.68 + .295*neutral)
     return [
         dict(grade, amount=0.),
-        dict(grade, amount=grade['amount']*.68, contrast=grade['contrast']*.74,
+        dict(grade, amount=gentle, contrast=grade['contrast']*.74,
              detail=grade['detail']*.8),
         dict(grade),
         dict(grade, amount=min(1., grade['amount']*1.12),
              warmth=min(.32, grade['warmth']+.035),
              contrast=min(.85, grade['contrast']*1.08), detail=min(.45, grade['detail']+.055))
     ]
-
-
-def grid(image):
-    out = image.copy()
-    w, h = out.size
-    draw = ImageDraw.Draw(out, 'RGBA')
-    font = ImageFont.load_default(size=12)
-    for v in range(10, 100, 10):
-        x, y = int(w*v/100), int(h*v/100)
-        draw.line((x, 0, x, h), fill=(255, 255, 255, 67))
-        draw.line((0, y, w, y), fill=(255, 255, 255, 67))
-        for pos in ((x-6, 1), (1, y-5)):
-            draw.text(pos, str(v), font=font, fill='white', stroke_width=1, stroke_fill='black')
-    return out
 
 
 def overlaps(a, b):
@@ -104,6 +94,11 @@ def refine(actor, note, original, balanced, group):
     if palette != 'natural':
         support = graded[palette]
         if confidence < 55 or support < .042:
+            palette = 'natural'
+        elif (palette in ('blue', 'teal') and raw[palette] > .4
+              and evidence(original, [0, 0, 1, 1])[palette] > .5
+              and support <= evidence(balanced, [0, 0, 1, 1])[palette] + .12):
+            # В воде того же цвета одной доли синих пикселей недостаточно.
             palette = 'natural'
         elif raw[palette] < .025:
             confidence = min(confidence, 68)
@@ -183,7 +178,8 @@ def choose(shot, decision, anchors):
     shot['look'] = LOOKS[label]
     shot['conditions'] = [title for key, title in (
         ('dim', 'Слабый свет'), ('spot', 'Пятно света'), ('green', 'Зелёная вода'),
-        ('haze', 'Низкая видимость')) if light.get(key, 0.) > .45]
+        ('blue', 'Синяя вода'), ('haze', 'Низкая видимость'))
+        if light.get(key, 0.) > (.19 if key == 'spot' else .45)][:4]
 
 
 def decisions(reply, ids):
@@ -229,14 +225,15 @@ def colorize(inputs, session, plan, trim):
                                          for n, a in enumerate(shot['actors'])]))
         boards = list(rowsheets(labels, width=208, height=117, page=6))
         boards.extend(rowsheets(detail, width=480, height=270, page=3))
-        result = session.consult(dict(shots=data), boards, lambda d: decisions(d, anchors))
+        result = session.review(dict(shots=data), boards, lambda d: decisions(d, anchors),
+                                start+1, start+len(batch), len(shots))
         for k, images in anchors.items():
-            if k not in result:
+            if result is not None and k not in result:
                 session.warnings.append(f'Для сцены {k} оставлен базовый цвет.')
             current = shots[k-1]
             before = len(current['actors'])
-            choose(current, result.get(k, {}), images)
-            if before and not current['actors']:
+            choose(current, (result or {}).get(k, {}), images)
+            if result is not None and k in result and before and not current['actors']:
                 session.warnings.append(f'Сцена {k} · объект не подтверждён. Оставлена обработка среды.')
     for shot in shots:
         if shot.get('lead'):
@@ -245,4 +242,6 @@ def colorize(inputs, session, plan, trim):
                 plan['hero'] = hero
                 plan['summary'] = ' → '.join(s['title'] for s in shots[:3])[:180]
     count = sum(len(s['actors']) for s in shots)
-    session.finish(f'Сравнено четыре варианта цвета для каждой сцены. Областей героев и стай {count}.')
+    coverage = ('для каждой сцены' if session.reviewed == len(shots)
+                else f'для {session.reviewed} из {len(shots)} сцен')
+    session.finish(f'Сравнено четыре варианта цвета {coverage}. Областей героев и стай {count}.')

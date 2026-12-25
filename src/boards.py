@@ -5,12 +5,26 @@ from pathlib import Path
 
 from PIL import Image, ImageDraw, ImageFont, ImageOps
 
-from analyze import ask
+from analyze import LocalReplyError, ask
 from reel import report
 
 
 def compact(data):
     return json.dumps(data, ensure_ascii=False, allow_nan=False, separators=(',', ':'))
+
+
+def grid(image):
+    out = image.copy()
+    w, h = out.size
+    draw = ImageDraw.Draw(out, 'RGBA')
+    font = ImageFont.load_default(size=12)
+    for v in range(10, 100, 10):
+        x, y = int(w*v/100), int(h*v/100)
+        draw.line((x, 0, x, h), fill=(255, 255, 255, 67))
+        draw.line((0, y, w, y), fill=(255, 255, 255, 67))
+        for pos in ((x-6, 1), (1, y-5)):
+            draw.text(pos, str(v), font=font, fill='white', stroke_width=1, stroke_fill='black')
+    return out
 
 
 def rowsheets(rows, width=224, height=126, page=8):
@@ -43,19 +57,21 @@ class Session:
         self.current = 0
         self.started = 0.
         self.calls = 0
+        self.reviewed = 0
         self.warnings = []
 
     def begin(self, stage):
         self.current = stage
         self.started = time.monotonic()
         self.calls = 0
+        self.reviewed = 0
         self.progress('Подготовка кадров')
 
     def progress(self, msg):
         report(f'{self.current}/5 · {NAMES[self.current-1]} · {msg}')
 
     def consult(self, data, sheets, validate):
-        name = PROMPTS[self.current-1]
+        name = 'detail' if self.current == 1 and data.get('detailReview') else PROMPTS[self.current-1]
         text = (Path(__file__).parent/'underwater-grade'/f'{name}.md').read_text()
         prompt = compact(dict(data, authorBrief=self.options['prompt'][:1000]))
         pictures = list(sheets)
@@ -68,6 +84,21 @@ class Session:
             self.calls += 1
             return ask(text + "\nReturn only valid JSON matching the requested schema and IDs.",
                        prompt, pictures, validate, timeout=480)
+
+    def review(self, data, sheets, validate, first, last, total):
+        """В длинном автоматическом фильме сбой одной группы не отменяет остальные."""
+        try:
+            result = self.consult(data, sheets, validate)
+        except (LocalReplyError, ValueError):
+            # Не пропускаем целую роль, явное задание, отмену или тайм-аут.
+            if (last == total and not self.reviewed) or self.options['prompt'].strip():
+                raise
+            self.warnings.append(
+                f'{NAMES[self.current-1]} · сцены {first}–{last}. '
+                'Нет пригодного ответа. Сохранены базовые решения для этой группы.')
+            return None
+        self.reviewed += last-first+1
+        return result
 
     def finish(self, detail):
         self.steps.append(dict(stage=NAMES[self.current-1], detail=detail, calls=self.calls,

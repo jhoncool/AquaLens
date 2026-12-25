@@ -30,6 +30,13 @@ import Foundation
     precondition(middle.light == SceneLight(green: 0.5, dim: 0.5, spot: 0.5, haze: 0.1))
     precondition(copy.resolved(at: 17.999).light == difficult)
     precondition(copy.resolved(at: 18).light == .clear)
+    grade.curve?[0].light?.blue = 0.2
+    grade.curve?[1].light?.blue = 0.8
+    precondition(abs((grade.resolved(at: 13).light?.blue ?? 0) - 0.5) < 1e-6)
+    let legacy = try JSONDecoder().decode(
+      SceneLight.self, from: Data(#"{"green":0,"dim":0,"spot":0,"haze":0}"#.utf8))
+    precondition(legacy.blue == nil && legacy.valid)
+    precondition(!SceneLight(green: 0, dim: 0, spot: 0, haze: 0, blue: 1.25).valid)
     grade.amount = 0
     precondition(grade.resolved(at: 13).amount == 0)
     precondition(Grade.dive.resolved(at: 0) == Grade.dive)
@@ -68,6 +75,55 @@ import Foundation
     water.light = SceneLight(green: 1, dim: 0, spot: 0, haze: 0)
     precondition(
       changed(pixel(engine.filter(green, water)), pixel(engine.filter(green, .dive))) > 1)
+    let blueData = Data(Array(repeating: [UInt8(2), 128, 198, 255], count: side * side).flatMap { $0 })
+    let deepWater = CIImage(
+      bitmapData: blueData, bytesPerRow: 4 * side, size: CGSize(width: side, height: side),
+      format: .RGBA8, colorSpace: engine.space)
+    let before = pixel(deepWater)
+    let old = pixel(engine.filter(deepWater, .dive))
+    var recovery = Grade.dive
+    recovery.light = SceneLight(green: 0, dim: 0, spot: 0, haze: 0, blue: 0.55)
+    let after = pixel(engine.filter(deepWater, recovery))
+    func brightness(_ p: [UInt8]) -> Int {
+      Int(p[0]) * 21 + Int(p[1]) * 72 + Int(p[2]) * 7
+    }
+    precondition(brightness(after) > brightness(old) && brightness(after) >= brightness(before))
+    precondition(after[2] > after[1] && after[1] > after[0] && after[0] > old[0])
+    precondition(after[2] - after[1] < before[2] - before[1])
+    precondition(pixel(engine.filter(deepWater, recovery, 1)) == before)
+    // A blue, already bright surface should keep its texture without drawing
+    // attention away from a darker animal. Test the actual rendered pixels.
+    func bluePixel(_ g: UInt8, _ b: UInt8) -> CIImage {
+      let pixels = Data(Array(repeating: [UInt8(2), g, b, 255], count: side * side).flatMap { $0 })
+      return CIImage(
+        bitmapData: pixels, bytesPerRow: 4 * side, size: CGSize(width: side, height: side),
+        format: .RGBA8, colorSpace: engine.space)
+    }
+    let sand = bluePixel(178, 251)
+    let lighterSand = bluePixel(194, 254)
+    let sandAfter = pixel(engine.filter(sand, recovery))
+    let paleAfter = pixel(engine.filter(lighterSand, recovery))
+    precondition(brightness(sandAfter) <= brightness(pixel(sand)) + 800)
+    precondition(brightness(paleAfter) > brightness(sandAfter) + 400)
+    precondition(sandAfter[0] > 30 && sandAfter[2] > sandAfter[1])
+    let fish = bluePixel(80, 125)
+    precondition(brightness(pixel(engine.filter(fish, recovery))) > brightness(pixel(fish)))
+    var torch = Grade.dive
+    torch.light = SceneLight(green: 0, dim: 0, spot: 0.35, haze: 0, blue: 0.18)
+    var ambient = torch
+    ambient.light = SceneLight(green: 0, dim: 0, spot: 0, haze: 0, blue: 0.18)
+    var prior = torch
+    prior.light?.blue = nil
+    let backdrop = bluePixel(85, 104)
+    let blueShadow = pixel(engine.filter(backdrop, torch))
+    precondition(changed(blueShadow, pixel(engine.filter(backdrop, prior))) < 3)
+    precondition(brightness(blueShadow) + 800 < brightness(pixel(engine.filter(backdrop, ambient))))
+    precondition(blueShadow[2] > blueShadow[1] && blueShadow[1] > blueShadow[0])
+    precondition(legacy.poolOfLight == 0 && difficult.poolOfLight == 0)
+    ambient.light = SceneLight(green: 0, dim: 0, spot: 0.19, haze: 0, blue: 0.18)
+    precondition(abs((ambient.light?.poolOfLight ?? 0) - 0.5) < 1e-6)
+    recovery.amount = 0
+    precondition(pixel(engine.filter(deepWater, recovery)) == before)
     let guide = ZoneGuide(
       focus: "single", accent: "warm", box: [0, 0.2, 1, 0.5], reef: [],
       center: 1, subjectPower: 0.85, reefPower: 0.4)

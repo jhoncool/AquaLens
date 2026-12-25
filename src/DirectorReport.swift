@@ -15,7 +15,8 @@ struct DirectorReport: Codable {
     steps.count == 5
       && steps.allSatisfy {
         $0.stage.count <= 40 && $0.detail.count <= 400 && $0.calls >= 1 && $0.seconds >= 0
-      } && note.count <= 300 && changes.count <= 30 && warnings.count <= 40
+      } && note.count <= 300
+      && changes.count <= maxReelScenes && warnings.count <= 2 * maxReelScenes + 40
       && (changes + warnings).allSatisfy { $0.count <= 300 }
   }
 }
@@ -96,6 +97,10 @@ struct ReportSheet: View {
             let s = plan.shots[i]
             VStack(alignment: .leading, spacing: 4) {
               Text("\(i+1). \(s.title)").fontWeight(.semibold)
+              Text(String(format: "Запись №%d · начало %02d:%04.1f · длина %.1f с",
+                          s.source + 1, Int(s.start / 60), s.start.truncatingRemainder(dividingBy: 60),
+                          Double(s.frames) / 30))
+                .font(.callout).foregroundStyle(.secondary).monospacedDigit()
               Text(
                 ([s.event, s.look].compactMap { $0 } + (s.conditions ?? [])).joined(
                   separator: " · ")

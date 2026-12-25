@@ -18,6 +18,7 @@ from analyze import ask, here, root, stop_processing
 from survey import grade_for_interval, risk, steady_window, survey
 from reel import FPS, Moment, Shot, areas, box, render, report
 from proofs import export_grade, zones_for
+from encounters import MAX_SCENES, film_limits
 
 
 def audio_level(item):
@@ -57,6 +58,23 @@ def collect(inputs, calm=True):
                           dB=audio_level(item), quick=rapid[:16], _points=points))
         for p, thumb in picks:
             samples[len(samples)+1] = (index, p.at, thumb)
+    if len(samples) > MAX_SCENES:
+        # В быстром режиме один лист на всю поездку. Оставляем по кадру из
+        # разных записей, затем дополняем лучшими оставшимися наблюдениями.
+        candidates = []
+        for key, (src, at, _) in samples.items():
+            points = stats[src]['_points']
+            p = min(points, key=lambda x: abs(x.at-at))
+            score = min(1., p.sharpness) + .3*p.activity - (risk(p) if calm else 0.)
+            candidates.append((score, key))
+        order = [k for _, k in sorted(candidates, reverse=True)]
+        selected = {}
+        for key in order:
+            selected.setdefault(samples[key][0], key)
+        picks = list(selected.values())
+        first = set(picks)
+        picks.extend(k for k in order if k not in first)
+        samples = {k:samples[k] for k in sorted(picks[:MAX_SCENES])}
     return samples, stats
 
 
@@ -78,6 +96,7 @@ def contact_sheets(samples):
 def request_plan(inputs, options):
     calm = options.get("calm", True)
     samples, stats = collect(inputs, calm)
+    seconds, max_cuts = film_limits(options, len(inputs))
     public = [{k: v for k, v in st.items() if not k.startswith("_")} for st in stats]
     report("Агент выбирает сюжет и размечает зоны…")
     skill = (here/"underwater-grade/director.md").read_text()
@@ -86,7 +105,7 @@ def request_plan(inputs, options):
               + ("\nCalm pace. Allow 5–9 seconds per observation when possible. "
                  "Give the main subject time on screen. Avoid rapid movement in quick intervals."
                  if calm else "\nChoose a natural pace for the story.")
-              + f"\nMaximum length {options['seconds']} seconds. A shorter reel is fine. "
+              + f"\nMaximum length {seconds} seconds, at most {max_cuts} cuts. A shorter reel is fine. "
               + "Author's creative brief as a JSON string — "
               + json.dumps(options["prompt"], ensure_ascii=False))
     if not options["prompt"].strip() and len(inputs) > 1:
@@ -95,7 +114,7 @@ def request_plan(inputs, options):
     reply = ask(skill, prompt, contact_sheets(samples),
                 lambda d: d if isinstance(d.get("cuts"), list) and d["cuts"] else None,
                 timeout=420)
-    return assemble(inputs, samples, options["seconds"], reply, stats, calm=calm)
+    return assemble(inputs, samples, seconds, reply, stats, calm=calm, max_cuts=max_cuts)
 
 
 def color(values):
@@ -125,10 +144,77 @@ def caption(text, fallback, length):
     if (not isinstance(text, str) or not re.search("[а-яА-ЯёЁ]", text)
             or any(c.isalpha() and not re.match("[а-яА-ЯёЁ]", c) for c in text)):
         return fallback
-    return " ".join(text.split())[:length]
+    clean = " ".join(text.split())
+    if len(clean) <= length:
+        return clean
+    short = clean[:length].rpartition(" ")[0].rstrip(" ,.–—-")
+    return (short or clean[:length-1]) + "…"
 
 
-def assemble(inputs, samples, limit, reply, stats=None, calm=True):
+def join_approaches(shots, stats, spare_frames, lead):
+    """Одна цветовая кривая и одна маска при непрерывном приближении к объекту."""
+    result = []
+    for shot in shots:
+        prev = result[-1] if result else None
+        if (not prev or prev['source'] != shot['source'] or prev['photo'] or shot['photo']
+                or prev['focus'] != shot['focus']):
+            result.append(shot)
+            continue
+        end = prev['start'] + prev['span']
+        gap = shot['start'] - end
+        points = stats[shot['source']].get('_points', [])
+        seam = [p for p in points if end-.3 <= p.at <= shot['start']+.3]
+        if (not -.001 <= gap <= 1.2 or not seam
+                or any(p.cut or risk(p) > 1.2 for p in seam)):
+            result.append(shot)
+            continue
+        # Возвращаем пропущенные кадры только из непрерывного исходника.
+        # Если лимит исчерпан, переносим оба края внутрь, сохраняя обе опоры.
+        total = prev['frames'] + shot['frames']
+        frames = total + min(spare_frames, max(0, math.floor(gap*FPS+1e-6)))
+        if frames > 15*FPS:
+            result.append(shot)
+            continue
+        span = frames/FPS
+        start = prev['start'] + max(0., (shot['start']+shot['span']-prev['start']-span)/2)
+        if start > prev['center'] or shot['center'] > start+span:
+            result.append(shot)
+            continue
+        # Сохраняем главную опору или ту, где силуэт виден крупнее.
+        def quality(s):
+            rect = s['box']
+            area = (rect[2]-rect[0])*(rect[3]-rect[1]) if rect else 0.
+            return ((s['source'], s['center']) == lead, area)
+        anchor = max([prev, shot], key=quality)
+        result[-1] = dict(anchor, start=start, frames=frames, span=span)
+        spare_frames -= frames-total
+    return result
+
+
+def fit_frames(rows, budget):
+    """Резервируем минимум каждому эпизоду до распределения оставшегося времени."""
+    requested = sum(row['frames'] for row in rows)
+    if requested <= budget:
+        return
+    floors = [min(row['frames'], FPS if row['photo'] else 2*FPS) for row in rows]
+    reserved = sum(floors)
+    if reserved > budget:
+        # В явном запросе может быть больше сцен, чем вмещает лимит даже
+        # при минимальной длине. Оставляем прежний приоритет финала и порядка.
+        for row, floor in zip(rows, floors):
+            row['frames'] = max(floor, round(row['frames'] * budget/requested))
+        return
+    # Целочисленные накопленные доли не теряют по кадру при каждом округлении.
+    extra, weight = budget-reserved, requested-reserved
+    used = assigned = 0
+    for row, floor in zip(rows, floors):
+        used += row['frames'] - floor
+        upto = used*extra // weight
+        row['frames'] = floor + upto - assigned
+        assigned = upto
+
+
+def assemble(inputs, samples, limit, reply, stats=None, calm=True, max_cuts=MAX_SCENES):
     """Модель выбирает порядок и акценты, код ограничивает время и проверяет пересечения."""
     rows = []
     seen = set()
@@ -158,21 +244,18 @@ def assemble(inputs, samples, limit, reply, stats=None, calm=True):
         rows.append(dict(source=source, center=center, photo=photo, frames=frames,
                          grade=grade, **hints,
                          title=caption(item.get("title"), title, 60), thumbnail=preview(image)))
-        if len(rows) == 30:
+        if len(rows) >= min(max_cuts, MAX_SCENES):
             break
     if not rows:
         raise ValueError("Агент не выбрал пригодные кадры")
     # Бюджет в кадрах. Сначала выделяем время финалу, сохраняя порядок остальных сцен.
     budget = max(5, min(180, int(limit))) * FPS
-    total = sum(r["frames"] for r in rows)
+    fit_frames(rows, budget)
     chosen = []
     for r in [rows[-1]] + rows[:-1]:
         if not budget:
             break
         frames = min(r["frames"], budget)
-        if total > limit*FPS:
-            frames = min(frames, max(FPS if r["photo"] else 2*FPS,
-                                     round(r["frames"] * limit*FPS/total)))
         source, center = r["source"], r["center"]
         low, high = 0., inputs[source]["duration"]
         for old in chosen:
@@ -197,13 +280,19 @@ def assemble(inputs, samples, limit, reply, stats=None, calm=True):
         if calm and points and not r["photo"]:
             start, frames = steady_window(points, start, frames, center, low, high, FPS)
             span = frames / FPS
-        r["grade"] = grade_for_interval(points, start, span, r["grade"])
         r.update(start=max(0, start), span=span, frames=frames)
         chosen.append(r)
         budget -= frames
     if not chosen:
         raise ValueError("Нет подходящего интервала")
     chosen = chosen[1:] + chosen[:1]
+    if stats:
+        key = reply.get("lead")
+        lead = samples[key][:2] if type(key) == int and key in samples else None
+        chosen = join_approaches(chosen, stats, budget, lead)
+        for shot in chosen:
+            points = stats[shot["source"]].get("_points", [])
+            shot["grade"] = grade_for_interval(points, shot["start"], shot["span"], shot["grade"])
     ending = reply.get("ending")
     sound = reply.get("sound") is True and any(
         inputs[r["source"]]["audio"] and not r["photo"] for r in chosen)
@@ -228,7 +317,7 @@ def export_plan(inputs, options, proposal, out, trim):
             grade["zones"] = zones
         m = Moment(src, row["center"], 100, "main", row["photo"], grade)
         shots.append(Shot(m, start, span, row["frames"]))
-    if not shots or sum(s.frames for s in shots)>180*FPS:
+    if not 1 <= len(shots) <= MAX_SCENES or sum(s.frames for s in shots)>180*FPS:
         raise ValueError("Неверная длительность плана")
     render(inputs, shots, out, trim, dict(options, mode="mixed"))
 

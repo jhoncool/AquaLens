@@ -15,7 +15,7 @@ struct Proof: Decodable {
   static func render(in folder: URL) throws {
     let data = FileHandle.standardInput.readDataToEndOfFile()
     let jobs = try JSONDecoder().decode([Proof].self, from: data)
-    guard !jobs.isEmpty, jobs.count <= 30, Engine.shared.kernel != nil,
+    guard !jobs.isEmpty, jobs.count <= maxReelScenes, Engine.shared.kernel != nil,
       ZoneTrack.kernel != nil
     else { throw CocoaError(.fileReadCorruptFile) }
     for (i, job) in jobs.enumerated() {

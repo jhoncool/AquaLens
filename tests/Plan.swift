@@ -60,7 +60,7 @@ import Foundation
       bytesPerRow: 0, bitsPerPixel: 0)!
     let thumbnail = image.representation(using: .jpeg, properties: [:])!
     var grade = Grade.dive
-    grade.light = SceneLight(green: 0.7, dim: 0.1, spot: 0, haze: 0.3)
+    grade.light = SceneLight(green: 0.7, dim: 0.1, spot: 0, haze: 0.3, blue: 0.32)
     grade.curve = [
       GradeKey(
         at: 1, scale: 1, warmth: 0.12, water: 0, contrast: 0, detail: 0, exposure: 0, cut: false)
@@ -107,6 +107,25 @@ import Foundation
     precondition(copy.match([files[0]]) == nil)
     precondition(copy.proposal.shots[0].grade == grade)
     precondition(copy.proposal.shots[0].accent == "warm")
+    // Длинная поездка. Сохраняются и сцены после 30-й, и замечания к ним.
+    var trip = plan
+    var entry = try JSONSerialization.jsonObject(with: JSONEncoder().encode(cut)) as! [String: Any]
+    entry["frames"] = 90
+    entry["span"] = 3
+    let short = try JSONDecoder().decode(
+      ReelProposal.Cut.self, from: JSONSerialization.data(withJSONObject: entry))
+    trip.shots = Array(repeating: short, count: 58)
+    let notes = Array(repeating: "Проверено", count: 58)
+    trip.review = DirectorReport(agent: .qwen, steps: plan.review!.steps, note: "",
+                                 changes: notes, warnings: notes)
+    let big = try SavedPlan(files: files, options: options, proposal: trip)
+    try JSONEncoder().encode(big).write(to: url)
+    let readTrip = try SavedPlan.read(url)
+    precondition(readTrip.proposal.shots.count == 58 && readTrip.proposal.length == 174)
+    trip.shots = Array(repeating: short, count: maxReelScenes+1)
+    let invalid = try SavedPlan(files: files, options: options, proposal: trip)
+    try JSONEncoder().encode(invalid).write(to: url)
+    precondition((try? SavedPlan.read(url)) == nil)
     var malformed = try JSONSerialization.jsonObject(with: data) as! [String: Any]
     var proposal = malformed["proposal"] as! [String: Any]
     let shots = proposal["shots"] as! [[String: Any]]

@@ -56,7 +56,7 @@ struct SavedPlan: Codable {
       ["crop", "blur", "keep"].contains(doc.options.stamp),
       ["hevc", "h264"].contains(doc.options.codec),
       ["cut", "slow", "fade"].contains(doc.options.ending),
-      (1...30).contains(doc.proposal.shots.count), doc.proposal.summary.count <= 300,
+      (1...maxReelScenes).contains(doc.proposal.shots.count), doc.proposal.summary.count <= 300,
       doc.proposal.review?.valid != false, (doc.proposal.hero?.count ?? 0) <= 100,
       ["fade", "slow", "cut"].contains(doc.proposal.ending),
       ["video", "photos", "mixed"].contains(doc.options.mode),

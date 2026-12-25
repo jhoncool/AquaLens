@@ -281,7 +281,15 @@ def local_color(color, base):
             clamp(exposure+.06*darkness-.06*bright, -.16, .2)]
 
 
-LIGHT_FIELDS = ('green', 'dim', 'spot', 'haze')
+def blue_excess(color):
+    """Разность B/G и единицы только при систематической потере красного."""
+    rg, floor, _, mid, _, water, bg, _, _ = color
+    # Голубая деталь на нейтральном фоне не меняет баланс всего видео.
+    loss = clamp((68-rg)/48) * clamp((water+.4*floor-8)/42)
+    return clamp(bg/100-1., 0., .85) * loss * clamp((mid-4)/18)
+
+
+LIGHT_FIELDS = ('green', 'dim', 'spot', 'haze', 'blue')
 COLOR_FIELDS = ('amount', 'warmth', 'water', 'contrast', 'detail', 'exposure')
 
 
@@ -295,8 +303,9 @@ def grade_for_interval(points, start, span, original):
         selected = [min(points, key=lambda p:abs(p.at-start-span/2))]
     elif span < .25:
         selected = selected[:1]
-    target = np.array([local_color(p.color, base) + list(p.light) for p in selected])
-    green, dim, spot, haze = target[:, 6:].T
+    target = np.array([local_color(p.color, base) + list(p.light) + [blue_excess(p.color)]
+                       for p in selected])
+    green, dim, spot, haze = target[:, 6:10].T
     target[:, 0] *= (1-.16*dim) * (1-.10*green)
     target[:, 1] *= 1-.55*green
     target[:, 3] *= 1-.18*dim
@@ -311,7 +320,13 @@ def grade_for_interval(points, start, span, original):
             soft[i] = .25*target[i]+.75*np.median(local, axis=0)
         segment = soft[lo:hi].copy()
         for i in range(lo, hi):
-            soft[i] = segment[max(0, i-lo-1):i-lo+2].mean(axis=0)
+            j = i-lo
+            soft[i] = segment[max(0, j-1):j+2].mean(axis=0)
+            # Баланс воды меняется медленнее движения героя и светового пятна.
+            window = segment[max(0, j-4):j+5]
+            soft[i, 10] = np.median(window[:, 10])
+            # При движении луча не переключаем баланс теней вслед за бликами.
+            soft[i, 8] = window[:, 8].mean()
     mid = np.median(soft, axis=0)
     mid[0] = max(mid[0], float(soft[:, 0].max())*.36)
     base.update({k:round(float(v), 4) for k, v in zip(COLOR_FIELDS, mid)})

@@ -65,6 +65,7 @@ final class ZoneTrack: @unchecked Sendable {
   }
 
   let guide: ZoneGuide
+  private let blueCast: Double
   let tracks: [[Sample]]
   var samples: [Sample] { tracks[0] }
   static let black = CIImage(color: .black).cropped(to: CGRect(x: 0, y: 0, width: 1, height: 1))
@@ -126,6 +127,8 @@ final class ZoneTrack: @unchecked Sendable {
     let reef = g.reefPower > 0 ? g.rect(g.reef) : nil
     guard Self.kernel != nil, box != nil || reef != nil, span > 0 else { return nil }
     guide = g
+    blueCast = min(1, max(0, ((grade.light?.blue ?? 0) - 0.08) / 0.25))
+      * (1 - (grade.light?.poolOfLight ?? 0))
     let gen = AVAssetImageGenerator(asset: asset)
     gen.appliesPreferredTrackTransform = true
     gen.maximumSize = CGSize(width: 704, height: 704)
@@ -311,7 +314,8 @@ final class ZoneTrack: @unchecked Sendable {
     source: """
       kernel vec4 ocean(__sample p, __sample local, __sample broad, __sample left, __sample right,
           vec4 roi, vec4 coral, vec2 dims, float fraction, float validity, float single,
-          float strength, float reefPower, float accent, float mini, vec4 tint, __sample under) {
+          float strength, float reefPower, float accent, float mini, vec4 tint, __sample under,
+          float neutralRecovery) {
         vec2 uv=destCoord()/dims;
         uv.y=1.0-uv.y;
         vec2 sd=min(uv-roi.xy,roi.zw-uv);
@@ -348,6 +352,11 @@ final class ZoneTrack: @unchecked Sendable {
         // Keep bright, pale markings from turning cyan when the red channel is lost.
         float pale=smoothstep(0.33,0.80,y)*smoothstep(0.03,0.24,p.b-p.r);
         shape-=pale*chroma*0.99*max(accent,0.0);
+        // Neutral foreground objects share the cast of the surrounding water.
+        // Reduce that cast on the tracked subject, not across its bounding box.
+        float sharedTint = smoothstep(0.04,0.30,p.b-p.r)*smoothstep(0.0,0.14,p.b-p.g);
+        float restore = neutralRecovery*sharedTint*single;
+        shape = mix(shape, vec3(0.046+edge*0.47)-0.67*chroma, restore);
         vec3 change=subject*shape;
         change+=reef*(chroma*0.36*room+vec3(0.016,0.005,-0.013)*room+vec3(edge*0.42));
         // All actors are graded from the same base. Do not stack their tints on overlap.
@@ -428,6 +437,7 @@ final class ZoneTrack: @unchecked Sendable {
     let valid = (lhs.mask == nil ? 0.0 : 1 - fraction) + (rhs.mask == nil ? 0.0 : fraction)
     let accent = hue == "warm" ? 1.0 : hue == "cool" ? -1.0 : 0.0
     let small = guide.rect(actor?.box ?? guide.box).map { $0.width * $0.height < 0.15 } ?? false
+    let neutral = actor?.palette == "silver" ? 0.85 : (actor?.palette == "natural" ? 0.57 : 0)
     let args: [Any] = [
       image, cl.applyingGaussianBlur(sigma: scale * 1.6).cropped(to: rect),
       cl.applyingGaussianBlur(sigma: scale * 6).cropped(to: rect), fit(lhs, rhs, fraction),
@@ -435,7 +445,7 @@ final class ZoneTrack: @unchecked Sendable {
       vector(focus), vector(lerp(a.reef, b.reef)), CIVector(x: rect.width, y: rect.height),
       fraction, valid, guide.focus == "single" ? 1.0 : 0.0,
       subject * confidence, reef, accent, small ? 1.0 : 0.0,
-      actor?.tint ?? CIVector(x: 0, y: 0, z: 0, w: 1), under,
+      actor?.tint ?? CIVector(x: 0, y: 0, z: 0, w: 1), under, blueCast * neutral,
     ]
     return Self.kernel?.apply(extent: rect, arguments: args) ?? under
   }

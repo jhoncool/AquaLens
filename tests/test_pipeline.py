@@ -12,7 +12,7 @@ from PIL import Image
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "src"))
 from boards import NAMES, Session
-from colorist import choose
+from colorist import choose, colorize
 from discovery import Window, best_ids, validated_events
 from finishing import edges, instructions, review_actions, tighten
 from pipeline import direction, prepare, subjects
@@ -234,6 +234,22 @@ class PipelineTests(unittest.TestCase):
         with patch("boards.ask", side_effect=SystemExit(143)) as ask, self.assertRaises(SystemExit):
             session.consult({}, [], dict)
         ask.assert_called_once()
+
+    def test_skipped_color_group_keeps_base_and_continues(self):
+        shots = [shot() for _ in range(9)]
+        shots[-1]['confidence'] = 85
+        plan = dict(shots=shots)
+        session = Session(OPTS)
+        frames = nullcontext(lambda *a: sample(85))
+        with patch('colorist.render_proofs', return_value=frames), patch.object(
+                session, 'consult', side_effect=[ValueError(), {9:dict(choice='A')}]):
+            colorize([INPUT], session, plan, 'mock')
+        self.assertEqual(session.reviewed, 1)
+        self.assertEqual(len(session.warnings), 1)
+        self.assertIn('1–8', session.warnings[0])
+        self.assertTrue(all(s['grade']['amount'] == BASE['amount'] for s in shots[:8]))
+        self.assertEqual(shots[-1]['grade']['amount'], 0.)
+        self.assertTrue(all(not s['actors'] for s in shots[:8]))
 
     def test_all_roles_validate_each_other(self):
         w = window()

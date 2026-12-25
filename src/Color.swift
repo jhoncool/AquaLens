@@ -2,12 +2,24 @@ import AVFoundation
 import AppKit
 import CoreImage
 
+// Один предел для сохранённых сцен и пакета проб при проверке черновика.
+let maxReelScenes = 60
+
 // Независимые признаки освещения, а не взаимоисключающие профили.
 struct SceneLight: Equatable, Codable {
   let green, dim, spot, haze: Double
+  // В старых планах нет замера синего. Их исходную обработку сохраняем.
+  var blue: Double? = nil
   static let clear = SceneLight(green: 0, dim: 0, spot: 0, haze: 0)
   var valid: Bool {
-    [green, dim, spot, haze].allSatisfy { (0...1).contains($0) }
+    [green, dim, spot, haze, blue ?? 0].allSatisfy { (0...1).contains($0) }
+  }
+  // Доля локального света на тёмном фоне. Даже у яркого фонаря spot
+  // часто не выше 0.3, когда рядом видны дно и освещённый объект.
+  var poolOfLight: Double {
+    guard blue != nil else { return 0 }
+    let t = min(1, max(0, (spot - 0.08) / 0.22))
+    return t * t * (3 - 2 * t)
   }
   var vector: CIVector { CIVector(x: green, y: dim, z: spot, w: haze) }
 }
@@ -47,7 +59,8 @@ struct Grade: Equatable, Codable {
     if let l = a.light, let r = b.light {
       g.light = SceneLight(
         green: blend(l.green, r.green), dim: blend(l.dim, r.dim),
-        spot: blend(l.spot, r.spot), haze: blend(l.haze, r.haze))
+        spot: blend(l.spot, r.spot), haze: blend(l.haze, r.haze),
+        blue: l.blue.map { blend($0, r.blue ?? $0) })
     }
     g.amount = min(1, max(0, amount * blend(a.scale, b.scale)))
     g.warmth = min(1, max(-1, warmth + blend(a.warmth, b.warmth)))
@@ -72,7 +85,7 @@ final class Engine: @unchecked Sendable {
   }
   let kernel = CIColorKernel(
     source: """
-      kernel vec4 aqua(__sample p, __sample avg, __sample wide, float amount, float warmth, float water, float contrast, float detail, float exposure, float split, float width, vec4 light) {
+      kernel vec4 aqua(__sample p, __sample avg, __sample wide, float amount, float warmth, float water, float contrast, float detail, float exposure, float split, float width, vec4 light, float castBlue, float poolOfLight) {
           if (destCoord().x < width*split) return p;
           float g = max(avg.g,0.07);
           float deficit = clamp(1.0-avg.r/g,0.0,1.0);
@@ -122,6 +135,49 @@ final class Engine: @unchecked Sendable {
           float beam=light.z*smoothstep(0.25,0.83,originalY)
                     *(1.0-0.70*smoothstep(0.38,0.92,deficit));
           float preserve=max(shadow,beam);
+          // Use the measured blue cast to estimate a conservative red component
+          // when red has hit the noise floor. Keep the open water blue.
+          if (castBlue >= 0.0) {
+            vec3 lampGrade = c;
+            float cold = smoothstep(0.085,0.255,castBlue);
+            float deep = smoothstep(0.22,0.43,castBlue);
+            float residual = chroma - 0.60*castBlue;
+            float openSea = smoothstep(-0.035,0.22,residual)
+                            *(0.42+0.58*smoothWater);
+            float redScale = clamp(0.975+warmth*0.13-1.24*residual-0.51*openSea,0.16,1.12);
+            float estimate = mix(p.r,p.g*redScale,smoothstep(0.20,0.88,deficit));
+            float cyan = p.b-g*castBlue*(0.68-0.31*openSea);
+            float mid = smoothstep(0.045,0.24,originalY)*(1.0-smoothstep(0.54,0.88,originalY));
+            float tone = clamp((p.g-0.49)*0.19*contrast,-0.025,0.050)
+                         + exposure*0.19 + edge*0.75 + 0.022*mid;
+            vec3 recovered = vec3(estimate,p.g,cyan)+vec3(tone*toe);
+            float mixBlue = cold*smoothstep(0.20,0.80,deficit)*(1.0-beam)
+                            *(1.0-0.17*openSea*(1.0-deep));
+            c = mix(c,recovered,mixBlue);
+            // A close textured surface can share the water cast even at a modest B/G ratio.
+            // Preserve open water, black silhouettes and distinctly blue markings.
+            float textured = (1.0-smoothWater)*(1.0-0.70*openSea);
+            float mildBlue = smoothstep(0.085,0.16,castBlue)*(1.0-smoothstep(0.23,0.40,castBlue));
+            float sharedTint = mildBlue*clear*smoothstep(0.065,0.19,chroma)
+                           *(1.0-smoothstep(0.27,0.51,chroma))*(1.0-preserve);
+            float k = sharedTint*(0.38+0.62*textured)*smoothstep(0.08,0.29,p.g);
+            vec3 mineral = vec3(p.g*(0.98+0.14*warmth),p.g,p.g*0.97)+vec3(tone*toe);
+            c = mix(c,mineral,0.85*k);
+            // Lift dark midtones while protecting black levels and lamps.
+            float target = originalY + mid*(0.012+0.028*cold+0.015*light.z);
+            float missing = clamp(target-dot(c,vec3(0.2126,0.7152,0.0722)),0.0,0.16);
+            c += vec3(missing*mid*surface*(1.0-preserve)*(0.52+0.37*cold));
+            // Reconstruction can add a lot of luma to pale sand under blue water.
+            // Roll off only the added light, retaining texture, hue and dark subjects.
+            float lit = deep * clear * smoothstep(0.34,0.64,p.g) * (1.0-preserve);
+            float newY = dot(c,vec3(0.2126,0.7152,0.0722));
+            float gain = max(0.0,newY-originalY);
+            float excess = gain - gain/(1.0+40.0*gain);
+            c *= 1.0 - lit*excess/max(0.01,newY);
+            // Directional lighting is intentional. Do not fill in the blue
+            // shadows around the light or undo the contrast of the beam.
+            c = mix(c,lampGrade,poolOfLight);
+          }
           // Limit fine contrast in fog. A small broad adjustment preserves detail.
           float reliefBroad=clamp(avg.g-wide.g,-0.028,0.028);
           c+=light.w*(0.50+0.50*toe)*vec3(0.66*reliefBroad);
@@ -165,7 +221,7 @@ final class Engine: @unchecked Sendable {
       extent: rect,
       arguments: [
         img, avg, wide, g.amount, g.warmth, g.water, g.contrast, g.detail, g.exposure, split,
-        rect.width, (g.light ?? .clear).vector,
+        rect.width, (g.light ?? .clear).vector, g.light?.blue ?? -1, g.light?.poolOfLight ?? 0,
       ])!
   }
   func composition(

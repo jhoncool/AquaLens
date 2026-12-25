@@ -88,6 +88,10 @@ def ask(skill, prompt, sheets, parse, timeout=180):
     return decode_reply(out, parse)
 
 
+class LocalReplyError(RuntimeError):
+    """Процесс локального Qwen завершился без пригодного для чтения ответа."""
+
+
 def local_reply(skill, prompt, images, timeout):
     cmd = [root/'llm/bin/python', root/'start.py', '--print', '--no-session', '--no-tools',
            '--no-extensions', '--no-mcp', '--no-context-files', '--no-skills',
@@ -103,7 +107,7 @@ def local_reply(skill, prompt, images, timeout):
             proc.wait(timeout=65)
         raise
     if proc.returncode:
-        raise RuntimeError("Локальный агент не смог завершить анализ")
+        raise LocalReplyError("Локальный агент не смог завершить анализ")
     return out
 
 
