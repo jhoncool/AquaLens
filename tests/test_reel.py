@@ -41,6 +41,19 @@ class ReelTests(unittest.TestCase):
         self.assertEqual(sum(c.frames for c in shots), 12*30)
 
     @patch("reel.analyze")
+    def test_custom_montage_uses_real_anchor_and_separate_masks(self, analyze):
+        analyze.return_value = dict(amount=.8, _times=[1.2, 5.4], picks=[
+            dict(index=1, score=80, focus="single", accent="warm", box=[10, 10, 90, 80]),
+            dict(index=2, score=78, focus="reef", reef=[1, 40, 95, 98])])
+        one, two = candidates(self.inputs[:1], self.options)
+        self.assertEqual(one.center, 1.2)
+        self.assertEqual(two.center, 5.4)
+        self.assertEqual(one.grade["zones"]["accent"], "warm")
+        self.assertEqual(one.grade["zones"]["box"], [.1, .1, .9, .8])
+        self.assertEqual(two.grade["zones"]["box"], [])
+        self.assertEqual(two.grade["zones"]["reef"], [.01, .4, .95, .98])
+
+    @patch("reel.analyze")
     def test_options_override_model(self, analyze):
         for mode in ["video", "photos"]:
             analyze.return_value = dict(amount=.8, picks=[

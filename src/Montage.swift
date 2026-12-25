@@ -2,7 +2,7 @@ import AVFoundation
 import SwiftUI
 import UniformTypeIdentifiers
 
-struct ReelOptions: Codable {
+struct ReelOptions: Codable, Equatable {
   var seconds = 30
   var clip = 5
   var mode = "video"
@@ -14,8 +14,10 @@ struct ReelOptions: Codable {
   var stamp = "crop"
   var codec = "hevc"
   var zones = true
-  var subjectPower = 0.72
-  var reefPower = 0.75
+  var calm = true
+  var adaptive = true
+  var subjectPower = 0.85
+  var reefPower = 0.40
 }
 
 struct ReelProposal: Codable {
@@ -23,6 +25,7 @@ struct ReelProposal: Codable {
     let source, frames: Int
     let center, start, span: Double
     let title, focus: String
+    var accent: String?
     let box, reef: [Double]
     let thumbnail: Data
     let photo: Bool
@@ -30,8 +33,22 @@ struct ReelProposal: Codable {
   }
   let summary, ending: String
   let sound: Bool
-  let shots: [Cut]
+  var shots: [Cut]
   var length: Double { Double(shots.reduce(0) { $0 + $1.frames }) / 30 }
+}
+
+// Не применяем старые координаты к новому файлу с тем же именем.
+struct SourceVersion: Equatable {
+  let size: Int?
+  let modified: Date?
+
+  init(_ url: URL) {
+    let values = try? URL(fileURLWithPath: url.path).resourceValues(forKeys: [
+      .fileSizeKey, .contentModificationDateKey,
+    ])
+    size = values?.fileSize
+    modified = values?.contentModificationDate
+  }
 }
 
 struct StampPicker: View {
@@ -84,6 +101,7 @@ struct ScenePreview: View {
 
 struct MontageSheet: View {
   @ObservedObject var s: Studio
+
   var canAsk: Bool {
     !s.reelFiles.isEmpty && !s.analyzing && s.reel.prompt.count <= 1000
       && (!s.limitAgent || s.validSeconds != nil)
@@ -94,6 +112,10 @@ struct MontageSheet: View {
       HStack {
         Text("Исходники (\(s.reelFiles.count))").font(.headline)
         Spacer()
+        if !s.reelFiles.isEmpty {
+          Button("Очистить") { s.reelFiles = [] }.buttonStyle(.plain).foregroundStyle(.secondary)
+            .help("Очистить список и план. Видео останутся на диске.")
+        }
         Button("Добавить…") { s.addSources() }
       }
       ScrollView {
@@ -115,7 +137,7 @@ struct MontageSheet: View {
             }.padding(7).background(.white.opacity(0.055), in: RoundedRectangle(cornerRadius: 6))
           }
         }
-      }.frame(height: 112)
+      }.frame(height: 99)
       HStack {
         Text("Пожелания для агента").font(.headline)
         Spacer()
@@ -134,6 +156,8 @@ struct MontageSheet: View {
           : "При изменении исходников или пожеланий план нужно будет составить заново."
       )
       .foregroundStyle(.secondary).font(.callout).fixedSize(horizontal: false, vertical: true)
+      Toggle("Избегать резких движений", isOn: $s.reel.calm)
+        .help("Сдвинуть границы планов к плавным участкам. Скорость видео остаётся 1×.")
       Button(action: s.propose) {
         Label(
           s.proposal == nil ? "Пусть агент решит" : "Предложить другой план",
@@ -180,26 +204,44 @@ struct MontageSheet: View {
       Text(plan.summary).lineLimit(2).font(.callout).help(plan.summary)
       ScrollView {
         VStack(spacing: 6) {
-          ForEach(Array(plan.shots.enumerated()), id: \.offset) { _, cut in
-            ScenePreview(shot: cut).help(
-              "Контуры показывают ориентиры для фильтров до уточнения и обрезки.")
+          ForEach(Array(plan.shots.enumerated()), id: \.offset) { index, cut in
+            Button {
+              if s.checkPlan(), s.reelFiles.indices.contains(cut.source) {
+                s.preview = PreviewSelection(id: index, shot: cut, url: s.reelFiles[cut.source])
+              }
+            } label: {
+              HStack(spacing: 4) {
+                ScenePreview(shot: cut)
+                Image(systemName: cut.photo ? "eye" : "play.circle").font(.title3).foregroundStyle(
+                  aqua)
+              }.contentShape(Rectangle())
+            }.buttonStyle(.plain).help(
+              "Сравнить исходник, базовую коррекцию и выделение героя. Рамки на миниатюре приблизительные."
+            )
           }
         }
-      }.frame(height: 142)
+      }.frame(height: 174)
       Divider()
       Toggle("Коррекция по зонам", isOn: $s.reel.zones).font(.headline)
-      power("Объект / стая", $s.reel.subjectPower, aqua)
+        .help("Усилить героя и риф отдельно от воды. Нажми на сцену, чтобы увидеть результат.")
+      power("Герой / стая", $s.reel.subjectPower, aqua)
       power("Кораллы", $s.reel.reefPower, .orange)
       ending
       HStack(spacing: 18) {
-        Toggle("Базовый цвет", isOn: $s.reel.grade)
+        Toggle("Цвет", isOn: $s.reel.grade).help("Базовая коррекция плана")
+        adaptation
         Toggle("Звук", isOn: $s.reel.sound).disabled(plan.shots.allSatisfy { $0.photo })
       }
     }
   }
 
+  var adaptation: some View {
+    Toggle("Адаптация", isOn: $s.reel.adaptive).disabled(!s.reel.grade)
+      .help("Менять коррекцию плавно вместе со светом внутри каждого плана.")
+  }
+
   var manual: some View {
-    VStack(alignment: .leading, spacing: 13) {
+    VStack(alignment: .leading, spacing: 10) {
       Text("Свои настройки").font(.headline)
       Text("Или нажми «Пусть агент решит». Перед экспортом увидишь план с кадрами и разметкой.")
         .font(.callout).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
@@ -247,7 +289,12 @@ struct MontageSheet: View {
       }
       ending
       Divider()
-      Toggle("Автокоррекция цвета", isOn: $s.reel.grade)
+      HStack {
+        Toggle("Базовый цвет", isOn: $s.reel.grade)
+        adaptation
+      }
+      Toggle("Коррекция по зонам", isOn: $s.reel.zones)
+        .help("Дополнительно выделить животное и риф по подсказкам агента.")
       Toggle("Исходный звук", isOn: $s.reel.sound).disabled(s.reel.mode == "photos")
     }
   }
@@ -255,6 +302,10 @@ struct MontageSheet: View {
     VStack(alignment: .leading, spacing: 13) {
       HStack {
         Label("Автомонтаж", systemImage: "film.stack").font(.title2.bold())
+        Menu("План") {
+          Button("Открыть план…", action: s.readPlan)
+          Button("Сохранить план…", action: s.writePlan).disabled(s.proposal == nil)
+        }.fixedSize().disabled(s.analyzing)
         Spacer()
         Text("MP4 · 1920 × 1080 · 30 кадр/с").foregroundStyle(.secondary)
       }
@@ -277,7 +328,7 @@ struct MontageSheet: View {
             manual
           }
         }.frame(width: 342)
-      }.frame(height: 400, alignment: .top)
+      }.frame(height: 413, alignment: .top)
       Divider()
       HStack(spacing: 28) {
         StampPicker(s: s)
@@ -287,9 +338,11 @@ struct MontageSheet: View {
         }
       }.disabled(s.analyzing)
       if !s.analyzing && s.reelError.isEmpty {
-        Label("После нажатия «Начать монтаж» выбери папку. Имя файла уже будет заполнено.",
-              systemImage: "folder")
-          .font(.callout).foregroundStyle(.secondary)
+        Label(
+          "После нажатия «Начать монтаж» выбери папку. Имя файла уже будет заполнено.",
+          systemImage: "folder"
+        )
+        .font(.callout).foregroundStyle(.secondary)
       }
       if !s.reelError.isEmpty { Text(s.reelError).foregroundStyle(.orange).lineLimit(2) }
       HStack {
@@ -314,11 +367,15 @@ struct MontageSheet: View {
       }.controlSize(.large)
     }.padding(21).frame(width: 762).background(Color(red: 0.07, green: 0.10, blue: 0.14))
       .tint(aqua).preferredColorScheme(.dark)
+      .sheet(item: $s.preview) { item in
+        CutPreview(s: s, index: item.id, cut: item.shot, url: item.url)
+      }
   }
 }
 extension Studio {
-  func pickSources() -> [URL] {
+  func pickSources(_ message: String? = nil) -> [URL] {
     let panel = NSOpenPanel()
+    if let message { panel.message = message }
     panel.title = "Добавить видео"
     panel.prompt = "Добавить"
     panel.allowedContentTypes = [.movie, .quickTimeMovie, .mpeg4Movie]
@@ -330,7 +387,23 @@ extension Studio {
   }
   func montage() {
     guard !editingReel, !analyzing, progress == nil else { return }
+    if proposal != nil {
+      if playing { toggle() }
+      editingReel = true
+      _ = checkPlan()
+      return
+    }
     prepareMontage(url.map { [$0] } ?? [])
+  }
+
+  func checkPlan() -> Bool {
+    guard proposal != nil else { return false }
+    guard sourceVersions == reelFiles.map(SourceVersion.init) else {
+      discardPlan()
+      reelError = "Исходники изменились. Составь новый план."
+      return false
+    }
+    return true
   }
   func prepareMontage(_ files: [URL]) {
     guard !editingReel, !analyzing, progress == nil else { return }
@@ -350,9 +423,12 @@ extension Studio {
     return save.runModal() == .OK ? save.url : nil
   }
   func discardPlan() {
+    preview = nil
     proposal = nil
+    sourceVersions = []
     if var manual = savedReel {
       manual.prompt = reel.prompt
+      manual.calm = reel.calm
       savedReel = nil
       reel = manual
     }
@@ -368,7 +444,9 @@ extension Studio {
   private func runMontage(preparing: Bool) {
     guard editingReel, !analyzing, progress == nil, !reelFiles.isEmpty, reel.prompt.count <= 1000
     else { return }
+    if !preparing, proposal != nil, !checkPlan() { return }
     let files = reelFiles
+    let versions = files.map(SourceVersion.init)
     let plan = preparing ? nil : proposal
     var options = reel
     options.codec = hevc ? "hevc" : "h264"
@@ -459,7 +537,7 @@ extension Studio {
             let answer = try? JSONDecoder().decode(ReelProposal.self, from: data),
             !answer.shots.isEmpty,
             answer.shots.allSatisfy({ files.indices.contains($0.source) && $0.frames > 0 }),
-            files == self.reelFiles
+            files == self.reelFiles, versions == files.map(SourceVersion.init)
           else {
             self.reelError = "Не удалось прочитать план агента."
             return
@@ -468,6 +546,7 @@ extension Studio {
           self.reel.ending = answer.ending
           self.reel.sound = answer.sound
           self.reel.grade = true
+          self.sourceVersions = versions
           self.proposal = answer
         } else {
           do {

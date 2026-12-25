@@ -14,8 +14,9 @@ import sys
 import numpy as np
 from PIL import Image, ImageDraw, ImageFont
 
-from analyze import ask, here, root, scan, stop_processing
-from reel import FPS, Moment, Shot, render, report
+from analyze import ask, here, root, stop_processing
+from survey import grade_for_interval, risk, steady_window, survey
+from reel import FPS, Moment, Shot, areas, box, render, report, zone_options
 
 
 def audio_level(item):
@@ -32,23 +33,29 @@ def audio_level(item):
     return round(20 * math.log10(max(.00001, rms)))
 
 
-def collect(inputs):
+def collect(inputs, calm=True):
     samples = {}
     stats = []
     # Больше проб для длинных записей. Сохраняем представительство всех файлов.
     for index, item in enumerate(inputs):
         report(f"Кадры и цвет · {index+1} из {len(inputs)}")
         duration = item["duration"]
-        count = max(6, min(24, 3*math.ceil(duration/5), 3*max(2, 16//len(inputs))))
-        sheet, rows = scan(item["path"], duration, count)
-        colors = np.median([row for row in rows if row], axis=0).astype(int).tolist()
-        stats.append(dict(V=index+1, duration=round(duration, 2), color=colors, dB=audio_level(item)))
-        for i, row in enumerate(rows):
-            if row is None:
+        count = min(24, max(5, math.ceil(duration/2.25)), max(5, 72//len(inputs)))
+        points, picks = survey(root/"video/bin/ffmpeg", item["path"], duration, count, calm)
+        colors = np.median([p.color[:6] for p in points], axis=0).round().astype(int).tolist()
+        rapid = []
+        for i, p in enumerate(points):
+            if risk(p) < .95:
                 continue
-            x, y = i%3*320, i//3*180
-            thumb = sheet.crop((x, y, x+320, y+180))
-            samples[len(samples)+1] = (index, duration*(i+.5)/count, thumb)
+            if rapid and p.at-rapid[-1][1] < .75:
+                rapid[-1][1] = round(p.at, 1)
+            else:
+                previous = points[max(0, i-1)].at
+                rapid.append([round(previous, 1), round(p.at, 1)])
+        stats.append(dict(V=index+1, duration=round(duration, 2), color=colors,
+                          dB=audio_level(item), quick=rapid[:16], _points=points))
+        for p, thumb in picks:
+            samples[len(samples)+1] = (index, p.at, thumb)
     return samples, stats
 
 
@@ -68,54 +75,52 @@ def contact_sheets(samples):
 
 
 def request_plan(inputs, options):
-    samples, stats = collect(inputs)
+    calm = options.get("calm", True)
+    samples, stats = collect(inputs, calm)
+    public = [{k: v for k, v in st.items() if not k.startswith("_")} for st in stats]
     report("Агент выбирает сюжет и размечает зоны…")
     skill = (here/"underwater-grade/director.md").read_text()
-    prompt = ("Параметры исходников. dB — примерный уровень звука, null — без звука. "
-              + json.dumps(stats, ensure_ascii=False)
-              + f"\nМаксимум {options['seconds']} с, можно короче. "
-              + "Пожелания автора (пустая строка означает свободный выбор) — "
+    prompt = ("Source metadata. dB is an estimate, null means no audio. "
+              + json.dumps(public, ensure_ascii=False)
+              + ("\nCalm pace. Allow 5–9 seconds per observation when possible. "
+                 "Give the main subject time on screen. Avoid rapid movement in quick intervals."
+                 if calm else "\nChoose a natural pace for the story.")
+              + f"\nMaximum length {options['seconds']} seconds. A shorter reel is fine. "
+              + "Author's creative brief as a JSON string — "
               + json.dumps(options["prompt"], ensure_ascii=False))
-    if not options["prompt"].strip() and len(inputs)>1:
-        prompt += f"\nСделай обзор всех {len(inputs)} источников. Сохрани разнообразие животных и рифов, по возможности по одному моменту из каждого файла. Проверь охват всех листов миниатюр."
+    if not options["prompt"].strip() and len(inputs) > 1:
+        prompt += (f"\nReview all {len(inputs)} sources. Make an overview of the best encounters. "
+                   "Skip weak or repetitive footage. Do not fill the entire time budget by default.")
     reply = ask(skill, prompt, contact_sheets(samples),
                 lambda d: d if isinstance(d.get("cuts"), list) and d["cuts"] else None,
-                timeout=300)
-    return assemble(inputs, samples, options["seconds"], reply, stats)
-
-
-def box(value):
-    if not isinstance(value, list) or len(value) != 4 or not all(
-            type(x) in (int, float) and math.isfinite(x) for x in value):
-        return []
-    scale = 1000 if max(value) > 100 else 100
-    v = [min(1, max(0, x/scale)) for x in value]
-    return v if v[2]-v[0] >= .025 and v[3]-v[1] >= .025 else []
+                timeout=420)
+    return assemble(inputs, samples, options["seconds"], reply, stats, calm=calm)
 
 
 def color(values):
     names = ["amount", "warmth", "water", "contrast", "detail", "exposure"]
-    limits = [(0,100), (-50,50), (-50,50), (0,90), (0,60), (-40,40)]
+    limits = [(0, 100), (-50, 50), (-50, 50), (0, 90), (0, 60), (-40, 40)]
     if not isinstance(values, list) or len(values) != 6 or not all(
             type(x) in (int, float) and math.isfinite(x) for x in values):
         values = [0]*6
-    return {k: max(lo, min(hi, x))/100 for k,x,(lo,hi) in zip(names, values, limits)}
+    return {k: max(lo, min(hi, x))/100 for k, x, (lo, hi) in zip(names, values, limits)}
 
 
 def preview(image):
     data = BytesIO()
-    image.resize((192,108), Image.Resampling.LANCZOS).save(data, quality=81, format="JPEG")
+    image.resize((192, 108), Image.Resampling.LANCZOS).save(data, quality=81, format="JPEG")
     return base64.b64encode(data.getvalue()).decode("ascii")
 
 
 def caption(text, fallback, length):
     # Иногда модель смешивает языки внутри названия. Не угадываем вид животного.
-    if not isinstance(text, str) or re.search("[a-zA-Z]", text) or not re.search("[а-яА-ЯёЁ]", text):
+    if (not isinstance(text, str) or not re.search("[а-яА-ЯёЁ]", text)
+            or any(c.isalpha() and not re.match("[а-яА-ЯёЁ]", c) for c in text)):
         return fallback
     return " ".join(text.split())[:length]
 
 
-def assemble(inputs, samples, limit, reply, stats=None):
+def assemble(inputs, samples, limit, reply, stats=None, calm=True):
     """Модель выбирает порядок и акценты, код ограничивает время и проверяет пересечения."""
     rows = []
     seen = set()
@@ -126,37 +131,24 @@ def assemble(inputs, samples, limit, reply, stats=None):
         key, length = item.get("id"), item.get("seconds")
         if type(key) != int or key not in samples or key in seen:
             continue
-        if type(length) not in (int,float) or not math.isfinite(length) or length <= 0:
+        if type(length) not in (int, float) or not math.isfinite(length) or length <= 0:
             continue
         source, center, image = samples[key]
         duration = inputs[source]["duration"]
         photo = item.get("kind") == "photo"
-        focus = item.get("focus")
-        if focus not in ("single", "school", "reef", "water"):
-            focus = "water"
-        subject = box(item.get("box")) if focus in ("single","school") else []
-        reef = box(item.get("reef"))
-        if focus == "reef" and not reef:
-            reef = box(item.get("box"))
+        hints = areas(item)
+        focus = hints["focus"]
         frames = round(max(1 if photo else 2, min(5 if photo else 15, length))*FPS)
         if not photo:
             frames = min(frames, int(duration*FPS))
         if frames < 1:
             continue
-        grade = color(grades.get(str(source+1)) if isinstance(grades,dict) else None)
-        # Страховка для почти потерянного красного. Не усиливаем тени в тёмной сцене.
-        if stats and grade["amount"] > 0:
-            ratio, floor, g05, mid, g95, water = stats[source]["color"]
-            if ratio < 8 and floor > 70 and mid > 30:
-                grade["amount"] = max(.91, grade["amount"])
-                grade["warmth"] = max(.16, grade["warmth"])
-                if g05 > 20 and g95 < 95:
-                    grade["contrast"] = max(.70, grade["contrast"])
+        grade = color(grades.get(str(source+1)) if isinstance(grades, dict) else None)
         seen.add(key)
         title = {"single": "Главный объект", "school": "Стая",
                  "reef": "Деталь рифа", "water": "Общий план"}[focus]
         rows.append(dict(source=source, center=center, photo=photo, frames=frames,
-                         focus=focus, box=subject, reef=reef, grade=grade,
+                         grade=grade, **hints,
                          title=caption(item.get("title"), title, 60), thumbnail=preview(image)))
         if len(rows) == 30:
             break
@@ -193,6 +185,11 @@ def assemble(inputs, samples, limit, reply, stats=None):
             continue
         span = min(.15, high-low) if r["photo"] else frames/FPS
         start = min(high-span, max(low, center - span*(0 if r["photo"] else .5)))
+        points = stats[source].get("_points") if stats else None
+        if calm and points and not r["photo"]:
+            start, frames = steady_window(points, start, frames, center, low, high, FPS)
+            span = frames / FPS
+        r["grade"] = grade_for_interval(points, start, span, r["grade"])
         r.update(start=max(0, start), span=span, frames=frames)
         chosen.append(r)
         budget -= frames
@@ -206,7 +203,7 @@ def assemble(inputs, samples, limit, reply, stats=None):
     if len(chosen) > 1:
         summary += " → " + chosen[-1]["title"]
     return dict(summary=caption(reply.get("summary"), summary, 180),
-                ending=ending if ending in ("fade","slow","cut") else "fade",
+                ending=ending if ending in ("fade", "slow", "cut") else "fade",
                 sound=sound, shots=chosen)
 
 
@@ -220,11 +217,14 @@ def export_plan(inputs, options, proposal, out, trim):
         grade = dict(row["grade"])
         if not options["grade"]:
             grade["amount"] = 0
+        if not options.get("adaptive", True):
+            grade.pop("curve", None)
         if options["zones"]:
-            grade["zones"] = {k:row[k] for k in ("focus","box","reef","center")}
-            grade["zones"].update(subjectPower=options["subjectPower"], reefPower=options["reefPower"])
-        m = Moment(src,row["center"],100,"main",row["photo"],grade)
-        shots.append(Shot(m,start,span,row["frames"]))
+            hint = {k: row[k] for k in ("focus", "box", "reef")}
+            hint["accent"] = row.get("accent", "neutral")
+            grade["zones"] = zone_options(hint, row["center"], options)
+        m = Moment(src, row["center"], 100, "main", row["photo"], grade)
+        shots.append(Shot(m, start, span, row["frames"]))
     if not shots or sum(s.frames for s in shots)>180*FPS:
         raise ValueError("Неверная длительность плана")
     render(inputs, shots, out, trim, dict(options, mode="mixed"))
@@ -234,8 +234,8 @@ if __name__ == "__main__":
     signal.signal(signal.SIGTERM, stop_processing)
     data = json.load(sys.stdin)
     if sys.argv[1] == "prepare":
-        result = request_plan(data["inputs"],data["options"])
+        result = request_plan(data["inputs"], data["options"])
         with os.fdopen(os.open(sys.argv[2], os.O_CREAT|os.O_EXCL|os.O_WRONLY, 0o600), "w") as f:
             json.dump(result, f, allow_nan=False)
     elif sys.argv[1] == "export":
-        export_plan(data["inputs"],data["options"],data["proposal"],sys.argv[2],sys.argv[3])
+        export_plan(data["inputs"], data["options"], data["proposal"], sys.argv[2], sys.argv[3])

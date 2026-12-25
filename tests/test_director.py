@@ -11,6 +11,7 @@ from PIL import Image
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "src"))
 from director import assemble, box, contact_sheets, export_plan, request_plan
 from reel import FPS
+from survey import Probe
 
 
 class DirectorTests(unittest.TestCase):
@@ -66,12 +67,33 @@ class DirectorTests(unittest.TestCase):
         self.assertEqual(plan["shots"][0]["frames"], 5 * FPS)
         self.assertLessEqual(plan["shots"][0]["span"], .15)
 
-    def test_color_guard(self):
-        stats = [dict(color=[1, 97, 21, 60, 86, 30])] * 2
-        p = assemble(self.inputs, self.samples, 30, self.reply, stats)
-        self.assertEqual(p["shots"][0]["grade"]["amount"], .91)
-        self.assertEqual(p["shots"][1]["grade"]["amount"], 0)
+    def test_grade_uses_local_evidence_not_whole_file(self):
+        points = [Probe(t, [97, 0, 20, 61, 90, 0, 96, 0, 1] if t < 6
+                       else [1, 97, 21, 60, 86, 30, 111, 1, 0]) for t in range(18)]
+        stats = [dict(color=[1, 97, 21, 60, 86, 30], _points=points), {}]
+        shots = assemble(self.inputs, self.samples, 30, self.reply, stats)["shots"]
+        self.assertLess(shots[0]["grade"]["amount"], .15)
+        self.assertEqual(shots[1]["grade"]["amount"], 0)
+        self.assertGreater(shots[2]["grade"]["amount"], .87)
         self.assertEqual(self.plan()["shots"][0]["grade"]["amount"], .6)
+
+    @patch("director.render")
+    def test_accent_round_trip_and_independent_toggles(self, render):
+        self.reply["cuts"][0]["accent"] = "warm"
+        self.reply["cuts"][1]["accent"] = "invalid"
+        plan = self.plan()
+        plan["shots"][0]["grade"]["curve"] = [{"at": 1}]
+        self.assertEqual(plan["shots"][1]["accent"], "neutral")
+        options = dict(grade=True, zones=True, adaptive=False, subjectPower=.85, reefPower=.4)
+        export_plan(self.inputs, options, plan, "out", "trim")
+        grade = render.call_args.args[1][0].moment.grade
+        self.assertEqual(grade["zones"]["accent"], "warm")
+        self.assertNotIn("curve", grade)
+        self.assertIn("curve", plan["shots"][0]["grade"])
+        export_plan(self.inputs, dict(options, zones=False, adaptive=True), plan, "out", "trim")
+        grade = render.call_args.args[1][0].moment.grade
+        self.assertNotIn("zones", grade)
+        self.assertIn("curve", grade)
 
     @patch("director.ask")
     @patch("director.collect")
@@ -80,7 +102,9 @@ class DirectorTests(unittest.TestCase):
         ask.return_value = self.reply
         request_plan(self.inputs, dict(seconds=30, prompt=""))
         ask.assert_called_once()
-        self.assertIn("обзор", ask.call_args.args[1])
+        self.assertIn("overview", ask.call_args.args[1])
+        self.assertIn("Russian", ask.call_args.args[0])
+        self.assertIn("Calm pace", ask.call_args.args[1])
         self.assertEqual(len(list(ask.call_args.args[2])), 1)
         pages = list(contact_sheets({n: self.samples[1] for n in range(25)}))
         self.assertEqual([p.height for p in pages], [8 * 206, 206])

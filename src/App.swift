@@ -82,6 +82,10 @@ struct Panel: View {
         Spacer()
         Button("Сбросить") { s.setProfile(s.profile) }.buttonStyle(.plain).foregroundStyle(aqua)
       }
+      if s.grade.curve != nil {
+        Toggle("Адаптация по времени", isOn: $s.adaptiveColor).controlSize(.small)
+          .help("Учитывать смену света в записи. Ползунки изменяют базу для всех участков.")
+      }
       control("Сила коррекции", $s.grade.amount)
       control("Теплота", $s.grade.warmth, -1)
       control("Синева воды", $s.grade.water, -1)
@@ -193,7 +197,9 @@ struct Editor: View {
           }
         }.background(Color.black.opacity(0.32)).disabled(s.progress != nil)
         Divider()
-        Panel(s: s)
+        ScrollView {
+          Panel(s: s)
+        }.frame(width: 290)
       }
     }.frame(minWidth: 960, minHeight: 670).background(Color(red: 0.07, green: 0.10, blue: 0.14))
       .tint(aqua)
@@ -316,12 +322,15 @@ struct Editor: View {
   }
   func applicationShouldTerminateAfterLastWindowClosed(_ sender: NSApplication) -> Bool { true }
 }
-@main struct AquaLens {
-  @MainActor static func main() {
-    let app = NSApplication.shared
-    let delegate = Delegate()
-    app.setActivationPolicy(.regular)
-    app.delegate = delegate
-    withExtendedLifetime(delegate) { app.run() }
+#if !AQUALENS_TESTS
+  @main struct AquaLens {
+    @MainActor static func main() {
+      let app = NSApplication.shared
+      let delegate = Delegate()
+      app.setActivationPolicy(.regular)
+      app.delegate = delegate
+      withExtendedLifetime(delegate) { app.run() }
+    }
   }
-}
+
+#endif
