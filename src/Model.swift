@@ -2,6 +2,26 @@ import AVFoundation
 import SwiftUI
 import UniformTypeIdentifiers
 
+// Оба режима используют одного агента, в том числе при запуске через Finder.
+func agentProcess() -> Process {
+  let custom = UserDefaults.standard.string(forKey: "AgentDirectory")
+  let root: URL
+  if let custom, custom.hasPrefix("/") {
+    root = URL(fileURLWithPath: custom, isDirectory: true)
+  } else {
+    root = FileManager.default.homeDirectoryForCurrentUser.appendingPathComponent(
+      "Library/Application Support/AquaLens")
+  }
+  let job = Process()
+  job.executableURL = root.appendingPathComponent("llm/bin/python")
+  job.currentDirectoryURL = root
+  var environment = ProcessInfo.processInfo.environment
+  environment["AQUALENS_AGENT_DIR"] = root.path
+  environment["PYTHONDONTWRITEBYTECODE"] = "1"
+  job.environment = environment
+  return job
+}
+
 enum Profile: String, CaseIterable {
   case shallow = "Снорклинг"
   case medium = "Фридайвинг"
@@ -60,11 +80,7 @@ final class StateBox: @unchecked Sendable {
   func analyze() {
     guard let url, !analyzing, progress == nil else { return }
     if playing { toggle() }
-    let root = FileManager.default.homeDirectoryForCurrentUser.appendingPathComponent(
-      "Library/Application Support/AquaLens")
-    let job = Process()
-    job.executableURL = root.appendingPathComponent("llm/bin/python")
-    job.currentDirectoryURL = root
+    let job = agentProcess()
     job.arguments = [
       Bundle.main.resourceURL!.appendingPathComponent("analyze.py").path, url.path,
       String(duration),

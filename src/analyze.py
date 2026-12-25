@@ -4,7 +4,7 @@ import numpy as np
 from PIL import Image
 from io import BytesIO
 
-root=Path.home()/'Library/Application Support/AquaLens'
+root = Path(os.environ.get('AQUALENS_AGENT_DIR', Path.home() / 'Library/Application Support/AquaLens'))
 here=Path(__file__).resolve().parent
 def scan(file,duration,n):
     sheet=Image.new('RGB',(960,180*(n//3)))

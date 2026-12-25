@@ -56,11 +56,7 @@ extension Studio {
       }
     }
     let tmp = temporaryMovie(target)
-    let job = Process()
-    let root = FileManager.default.homeDirectoryForCurrentUser.appendingPathComponent(
-      "Library/Application Support/AquaLens")
-    job.currentDirectoryURL = root
-    job.executableURL = root.appendingPathComponent("llm/bin/python")
+    let job = agentProcess()
     let pipe = Pipe()
     job.standardOutput = pipe
     job.standardError = FileHandle.nullDevice
