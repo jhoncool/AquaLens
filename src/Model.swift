@@ -87,7 +87,6 @@ final class StateBox: @unchecked Sendable {
   }
   @Published var reelFiles: [URL] = [] { didSet { if oldValue != reelFiles { discardPlan() } } }
   @Published var editingReel = false
-  @Published var destination: URL?
   @Published var reelError = ""
   let player = AVPlayer()
   @Published var stage = ""

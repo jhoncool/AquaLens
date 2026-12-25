@@ -286,12 +286,11 @@ struct MontageSheet: View {
           Text("H.264 · совместимость").tag(false)
         }
       }.disabled(s.analyzing)
-      HStack {
-        Button("Сохранить как…") { s.chooseDestination() }
-        Text(s.destination?.path ?? "Выбери файл для готового ролика").lineLimit(1).truncationMode(
-          .middle
-        ).foregroundStyle(.secondary)
-      }.disabled(s.analyzing)
+      if !s.analyzing && s.reelError.isEmpty {
+        Label("После нажатия «Начать монтаж» выбери папку. Имя файла уже будет заполнено.",
+              systemImage: "folder")
+          .font(.callout).foregroundStyle(.secondary)
+      }
       if !s.reelError.isEmpty { Text(s.reelError).foregroundStyle(.orange).lineLimit(2) }
       HStack {
         if s.analyzing {
@@ -307,9 +306,9 @@ struct MontageSheet: View {
             s.hevc = true
           }
           Spacer()
-          Button("Начать монтаж") { s.startMontage() }.buttonStyle(.borderedProminent)
+          Button("Начать монтаж…") { s.startMontage() }.buttonStyle(.borderedProminent)
             .disabled(
-              s.destination == nil || s.reelFiles.isEmpty
+              s.reelFiles.isEmpty
                 || (s.proposal == nil && s.validSeconds == nil) || s.reel.prompt.count > 1000)
         }
       }.controlSize(.large)
@@ -338,20 +337,17 @@ extension Studio {
     if playing { toggle() }
     discardPlan()
     reelFiles = files
-    destination = nil
     reelError = ""
     editingReel = true
   }
-  func chooseDestination() {
+  private func chooseDestination() -> URL? {
     let save = NSSavePanel()
     save.title = "Куда сохранить монтаж"
     save.allowedContentTypes = [.mpeg4Movie]
     save.nameFieldStringValue = "AquaLens-Highlights.mp4"
-    save.prompt = "Выбрать"
-    if save.runModal() == .OK {
-      destination = save.url
-      reelError = ""
-    }
+    save.message = "Выбери папку для готового ролика. Предложенное имя можно оставить."
+    save.prompt = "Начать монтаж"
+    return save.runModal() == .OK ? save.url : nil
   }
   func discardPlan() {
     proposal = nil
@@ -406,7 +402,7 @@ extension Studio {
         "aqualens-\(UUID().uuidString).json")
       tmp = target
     } else {
-      guard let dest = destination else { return }
+      guard let dest = chooseDestination() else { return }
       target = dest
       tmp = temporaryMovie(target)
       let destURL = target.resolvingSymlinksInPath().standardizedFileURL
