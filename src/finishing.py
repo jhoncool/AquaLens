@@ -1,0 +1,193 @@
+"""Выбор безопасных границ по соседним кадрам и проверка черновика."""
+import os
+from pathlib import Path
+import subprocess
+import tempfile
+
+import numpy as np
+from PIL import Image, ImageOps
+
+from analyze import root
+from boards import rowsheets
+from director import caption
+from proofs import export_grade, job, render_proofs, sample_times
+from reel import FPS
+from survey import risk
+
+DRAFT_FPS = 6
+SIZE = (384, 216)
+
+
+def edges(shot, points, critic=False):
+    """Модель выбирает целочисленные подрезки. Ни одна не затрагивает опорный момент."""
+    options = {'keep': (0, 0)}
+    if shot['photo'] or shot['frames'] < 3*FPS:
+        return options, [0., 0.]
+    a, b = shot['start'], shot['start']+shot['span']
+    movement = [max((risk(p) for p in points if lo < p.at < hi), default=0.)
+                for lo, hi in ((a, a+.68), (b-.68, b))]
+    pad = 1.1 if shot['event'] in ('Кормление', 'Взаимодействие', 'Преследование', 'Появление') else .65
+    for k, (name, room) in enumerate((('head', shot['center']-a), ('tail', b-shot['center']))):
+        if critic and movement[k] < .8:
+            continue
+        trim = min(9 if critic else 18, int((room-pad)*FPS), shot['frames']//8)
+        if trim >= 5:
+            options[name] = (trim, 0) if not k else (0, trim)
+    if not critic and 'head' in options and 'tail' in options:
+        options['both'] = (options['head'][0], options['tail'][1])
+    return options, [round(v, 2) for v in movement]
+
+
+def tighten(shot, pair):
+    head, tail = pair
+    shot['start'] += head/FPS
+    shot['frames'] -= head+tail
+    shot['span'] = shot['frames']/FPS
+    # Сохраняем соседние узлы кривой по абсолютным меткам исходника.
+    curve = shot['grade'].get('curve')
+    if curve:
+        shot['grade']['curve'] = [k for k in curve
+                                  if shot['start']-.99 <= k['at'] <= shot['start']+shot['span']+.99]
+
+
+def instructions(reply, key, allowed):
+    if not isinstance(reply.get(key), list):
+        return None
+    found = {}
+    for row in reply[key]:
+        if not isinstance(row, dict):
+            continue
+        i, action = row.get('id'), row.get('action')
+        if type(i) == int and i in allowed and i not in found and isinstance(action, str):
+            if action in allowed[i]:
+                found[i] = row
+    # Пустой список замечаний — корректный ответ критика.
+    return (found, caption(reply.get('note'), '', 180))
+
+
+def edit(inputs, session, plan, stats, trim):
+    session.begin(4)
+    shots = plan['shots']
+    allowed, data, jobs = {}, [], []
+    for i, s in enumerate(shots, 1):
+        actions, movement = edges(s, stats[s['source']]['_points'])
+        allowed[i] = actions
+        data.append(dict(id=i, duration=round(s['frames']/FPS, 2), event=s['event'],
+                         lead=s.get('lead', False), edgeRisk=movement, allowed=list(actions),
+                         trimFrames=actions))
+        times = sample_times(s, [0., .09, .22, .50, .78, .91, 1.])
+        jobs.append(job(inputs, s, times, [export_grade(s, session.options)]))
+    with render_proofs(trim, jobs) as frame:
+        rows = []
+        for i, s in enumerate(shots):
+            views = [frame(i, j) for j in range(len(jobs[i]['times']))]
+            rows.append((f"Shot {i+1}   {s['frames']/FPS:.1f}s   {'still' if s['photo'] else '1x'}",
+                         views if len(views) == 7 else views*7))
+    session.progress('Сравнение начала, конца и стыков')
+    decisions, _ = session.consult(dict(shots=data, fps=FPS, preferSteady=session.options.get('calm', True)),
+                                   rowsheets(rows, 160, 90, 9),
+                                   lambda d: instructions(d, 'edits', allowed))
+    count = 0
+    for i, row in decisions.items():
+        if row['action'] != 'keep':
+            tighten(shots[i-1], allowed[i][row['action']])
+            count += 1
+    session.finish(f'Скорость 1×. Уточнены границы сцен — {count} из {len(shots)}.')
+
+
+def draft(inputs, session, plan, trim, folder):
+    """Собираем короткую визуальную копию с цветом, масками, стоп-кадрами и финалом."""
+    shots = plan['shots']
+    total = cursor = 0
+    jobs, spans = [], []
+    for s in shots:
+        total += s['frames']
+        end = round(total*DRAFT_FPS/FPS)
+        n = max(1, end-cursor)
+        spans.append((cursor, n))
+        cursor += n
+        times = sample_times(s, np.linspace(0., 1., n))
+        jobs.append(job(inputs, s, times, [export_grade(s, session.options)], session.options))
+    source, video, decoded = [folder/name for name in ('frames.rgb', 'draft.mp4', 'film.rgb')]
+    with render_proofs(trim, jobs) as frame, source.open('wb') as out:
+        for i, (_, n) in enumerate(spans):
+            for j in range(n):
+                im = frame(i, 0 if shots[i]['photo'] else j)
+                out.write(ImageOps.pad(im, SIZE, color='black').tobytes())
+    ff = [root/'video/bin/ffmpeg', '-nostdin', '-hide_banner', '-v', 'error', '-n']
+    cmd = ff + ['-f', 'rawvideo', '-pix_fmt', 'rgb24', '-s', f'{SIZE[0]}x{SIZE[1]}',
+                '-framerate', str(DRAFT_FPS), '-i', source]
+    fade = min(spans[-1][1]//2, {'cut': 0, 'fade': 1, 'slow': 2}[plan['ending']]*DRAFT_FPS)
+    if fade:
+        cmd += ['-vf', f'fade=out:s={cursor-fade-1}:n={fade}']
+    subprocess.run(cmd+['-c:v', 'libx264', '-preset', 'veryfast', '-crf', '17', '-pix_fmt',
+                        'yuv420p', video], check=True, timeout=90)
+    source.unlink()
+    subprocess.run(ff+['-i', video, '-pix_fmt', 'rgb24', '-f', 'rawvideo', decoded],
+                   check=True, timeout=90)
+    length = SIZE[0]*SIZE[1]*3
+    if decoded.stat().st_size != cursor*length:
+        raise ValueError('Неверная длина черновика')
+    rows, fingerprints = [], []
+    with decoded.open('rb') as stream:
+        for i, (start, n) in enumerate(spans):
+            pictures = []
+            for offset in np.linspace(0, n-1, 7).round().astype(int):
+                stream.seek((start+int(offset))*length)
+                pictures.append(Image.frombytes('RGB', SIZE, stream.read(length)))
+            rows.append((f'Shot {i+1}   {start/DRAFT_FPS:.1f} - {(start+n)/DRAFT_FPS:.1f}s', pictures))
+            fingerprints.append(np.array([np.asarray(p.resize((32, 18))) for p in pictures[1:-1]], float))
+    return rows, fingerprints
+
+
+def review_actions(shots, stats, fingerprints):
+    allowed, trims = {}, {}
+    for i, s in enumerate(shots, 1):
+        trims[i], _ = edges(s, stats[s['source']]['_points'], critic=True)
+        actions = list(trims[i])
+        if s['grade']['amount'] > .22:
+            actions.append('soften')
+        if s['actors']:
+            actions.append('reduce')
+        if 1 < i < len(shots) and not s.get('lead') and s['event'] not in (
+                'Кормление', 'Взаимодействие', 'Появление', 'Преследование'):
+            # Для удаления нужны и визуальное совпадение нескольких кадров, и вердикт критика.
+            if any(np.abs(fingerprints[i-1]-f).mean() < 6.0 for f in fingerprints[:i-1]):
+                actions.append('remove')
+        allowed[i] = actions
+    return allowed, trims
+
+
+def critique(inputs, session, plan, stats, trim):
+    session.begin(5)
+    session.progress('Черновой фильм с цветом и масками')
+    with tempfile.TemporaryDirectory(prefix='aqualens-film-') as folder:
+        rows, signatures = draft(inputs, session, plan, trim, Path(folder))
+    shots = plan['shots']
+    allowed, trims = review_actions(shots, stats, signatures)
+    data = [dict(id=i, allowed=allowed[i], title=s['title'], lead=s.get('lead', False),
+                 event=s['event']) for i, s in enumerate(shots, 1)]
+    session.progress('Просмотр черновика и проверка замечаний')
+    fixes, note = session.consult(dict(shots=data, ending=plan['ending']),
+                                  rowsheets(rows, 160, 90, 9),
+                                  lambda d: instructions(d, 'fixes', allowed))
+    changes, keep = [], []
+    actions = {'remove': 'убран повтор', 'reduce': 'смягчён акцент', 'soften': 'смягчён цвет',
+               'head': 'подрезано начало', 'tail': 'подрезан конец'}
+    for i, s in enumerate(shots, 1):
+        action = fixes.get(i, {}).get('action', 'keep')
+        if action == 'soften':
+            s['grade']['amount'] *= .84
+        if action == 'reduce':
+            for a in s['actors']:
+                a['strength'] *= .76
+        if action in ('head', 'tail'):
+            tighten(s, trims[i][action])
+        if action != 'keep':
+            changes.append(f'«{s["title"]}» — {actions[action]}.')
+        if action != 'remove':
+            keep.append(s)
+    plan['shots'] = keep
+    session.finish(f'Проверен черновик {SIZE[0]} × {SIZE[1]}, {DRAFT_FPS} кадров/с. Правок {len(changes)}.')
+    plan['review'] = dict(steps=session.steps, note=note, changes=changes, warnings=session.warnings,
+                          agent=os.environ.get("AQUALENS_AGENT", "qwen"))

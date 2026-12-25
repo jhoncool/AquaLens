@@ -2,10 +2,21 @@ import AVFoundation
 import AppKit
 import CoreImage
 
+// Независимые признаки освещения, а не взаимоисключающие профили.
+struct SceneLight: Equatable, Codable {
+  let green, dim, spot, haze: Double
+  static let clear = SceneLight(green: 0, dim: 0, spot: 0, haze: 0)
+  var valid: Bool {
+    [green, dim, spot, haze].allSatisfy { (0...1).contains($0) }
+  }
+  var vector: CIVector { CIVector(x: green, y: dim, z: spot, w: haze) }
+}
+
 // Времена принадлежат исходному asset. Одинаковый результат при перемотке и экспорте.
 struct GradeKey: Equatable, Codable {
   let at, scale, warmth, water, contrast, detail, exposure: Double
   let cut: Bool
+  var light: SceneLight? = nil
 }
 
 struct Grade: Equatable, Codable {
@@ -17,6 +28,7 @@ struct Grade: Equatable, Codable {
   var detail: Double = 0.4
   var exposure: Double = 0
   var curve: [GradeKey]? = nil
+  var light: SceneLight? = nil
 
   func resolved(at time: Double) -> Grade {
     guard time.isFinite, amount > 0, let keys = curve, !keys.isEmpty else { return self }
@@ -32,6 +44,11 @@ struct Grade: Equatable, Codable {
     func blend(_ x: Double, _ y: Double) -> Double { x + (y - x) * t }
     var g = self
     g.curve = nil
+    if let l = a.light, let r = b.light {
+      g.light = SceneLight(
+        green: blend(l.green, r.green), dim: blend(l.dim, r.dim),
+        spot: blend(l.spot, r.spot), haze: blend(l.haze, r.haze))
+    }
     g.amount = min(1, max(0, amount * blend(a.scale, b.scale)))
     g.warmth = min(1, max(-1, warmth + blend(a.warmth, b.warmth)))
     g.water = min(1, max(-1, water + blend(a.water, b.water)))
@@ -55,7 +72,7 @@ final class Engine: @unchecked Sendable {
   }
   let kernel = CIColorKernel(
     source: """
-      kernel vec4 aqua(__sample p, __sample avg, __sample wide, float amount, float warmth, float water, float contrast, float detail, float exposure, float split, float width) {
+      kernel vec4 aqua(__sample p, __sample avg, __sample wide, float amount, float warmth, float water, float contrast, float detail, float exposure, float split, float width, vec4 light) {
           if (destCoord().x < width*split) return p;
           float g = max(avg.g,0.07);
           float deficit = clamp(1.0-avg.r/g,0.0,1.0);
@@ -93,7 +110,22 @@ final class Engine: @unchecked Sendable {
           float luma = dot(c,vec3(0.2126,0.7152,0.0722));
           c = mix(c,vec3(luma),0.43*glint);
           c = max(c,p.rgb*vec3(0.20,0.30,0.28));
-          return vec4(clamp(mix(p.rgb,c,amount),0.0,1.0),p.a);
+          // In green water, separate a broad cast from detail on plants and coral.
+          float greenCast = light.x * smoothstep(0.035,0.22,(wide.g-wide.b)/max(0.16,wide.g))
+                            * smoothstep(0.12,0.6,deficit);
+          vec3 balanced = vec3(mix(p.r,p.g*0.72,deficit*0.66), p.g*0.90,
+                               mix(p.b,p.g*0.88,0.62)) + vec3(0.55*lift);
+          c = mix(c,balanced,greenCast*(0.58+0.38*smoothWater));
+          // Do not stretch the noise floor at night, or turn a lit subject red.
+          float originalY=dot(p.rgb,vec3(0.2126,0.7152,0.0722));
+          float shadow=light.y*(1.0-smoothstep(0.035,0.25,originalY));
+          float beam=light.z*smoothstep(0.25,0.83,originalY)
+                    *(1.0-0.70*smoothstep(0.38,0.92,deficit));
+          float preserve=max(shadow,beam);
+          // Limit fine contrast in fog. A small broad adjustment preserves detail.
+          float reliefBroad=clamp(avg.g-wide.g,-0.028,0.028);
+          c+=light.w*(0.50+0.50*toe)*vec3(0.66*reliefBroad);
+          return vec4(clamp(mix(p.rgb,c,amount*(1.0-0.94*preserve)),0.0,1.0),p.a);
       }
       """)
   func hideStamp(_ image: CIImage, _ mode: String?) -> CIImage {
@@ -133,7 +165,7 @@ final class Engine: @unchecked Sendable {
       extent: rect,
       arguments: [
         img, avg, wide, g.amount, g.warmth, g.water, g.contrast, g.detail, g.exposure, split,
-        rect.width,
+        rect.width, (g.light ?? .clear).vector,
       ])!
   }
   func composition(

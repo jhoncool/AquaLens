@@ -27,6 +27,28 @@ class Probe:
     sharpness: float = 0.0
     change: float = 0.0  # отличие от соседней пробы
     cut: bool = False
+    activity: float = 0.  # локальные изменения на фоне движения камеры
+    light: tuple = (0., 0., 0., 0.)  # зелёная вода, темнота, пятно света, взвесь
+
+
+def conditions(r, g, b, sharpness):
+    """Независимые мягкие признаки. Тёмная сцена может содержать яркий луч."""
+    y = .21*r + .72*g + .07*b
+    low, mid, high, peak = np.percentile(y, [5, 50, 95, 99.5])
+    # Зеленоватая вода должна занимать заметную часть изображения.
+    green = ((g > b*1.10) & (g > r*1.27) & (g > 26)).mean()
+    dim = clamp((64-mid)/45) * clamp((88-low)/54)
+    spot = clamp((peak-mid-74)/68) * clamp((105-mid)/68) * clamp((peak-118)/65)
+    haze = (clamp((102-(high-low))/76) * clamp((mid-35)/46)
+            * clamp((.32-sharpness)/.2) * clamp((218-mid)/45))
+    return tuple(round(float(z), 4) for z in (clamp((green-.18)/.65), dim, spot, haze))
+
+
+def local_activity(delta):
+    """Изменение небольшой области относительно остальных ячеек кадра."""
+    blocks = delta.reshape(9, 10, 16, 10).mean(axis=(1, 3))
+    # Не повышаем приоритет ни сплошной вспышки, ни одиночного пикселя шума.
+    return clamp((np.partition(blocks.ravel(), -3)[-3] - np.median(blocks) - 3)/38)
 
 
 def camera_shift(a, b):
@@ -76,15 +98,17 @@ def measure(frame, previous):
     x = small.astype(np.float32)
     lap = 4*x[1:-1, 1:-1]-x[2:, 1:-1]-x[:-2, 1:-1]-x[1:-1, 2:]-x[1:-1, :-2]
     sharpness = float(abs(lap).mean() / max(12., float(x.std())))
-    p = Probe(0., color, sharpness=sharpness)
+    p = Probe(0., color, sharpness=sharpness, light=conditions(r, g, b, sharpness))
     if previous is not None:
-        p.change = float(abs(x-previous).mean()/255.)
+        delta = abs(x-previous)
+        p.activity = local_activity(delta)
+        p.change = float(delta.mean()/255.)
         # После чтения PTS переведём сдвиг между пробами в скорость.
         p.movement = camera_shift(previous, small)
     return p, small
 
 
-def candidate_indices(points, count, calm=True):
+def candidate_indices(points, count, calm=True, actions=False):
     """Оставляем и спокойные события. Один кандидат из каждого участка записи."""
     if not points:
         return []
@@ -98,7 +122,9 @@ def candidate_indices(points, count, calm=True):
             p = points[i]
             neighbors = points[max(0, i-2):i+3]
             motion = sum(risk(v) for v in neighbors)/len(neighbors)
-            return (.3*min(1.4, p.sharpness / detail)
+            # Отдельное движение полезно даже на неподвижном общем плане.
+            event = .43*p.activity/(1+motion) if actions and not p.cut else 0.
+            return (event + .3*min(1.4, p.sharpness / detail)
                     + .2*min(.9, p.change*8)
                     - (.72 if calm else .25)*motion
                     - .25*abs(i-mid)/len(group) - .4*(p.color[3] < 8))
@@ -107,8 +133,20 @@ def candidate_indices(points, count, calm=True):
     return result
 
 
-def survey(ffmpeg, file, duration, count, calm=True):
-    """Последовательное декодирование и ограниченный набор миниатюр для Qwen."""
+def neighbors(points, index, seconds=.85):
+    """Не показываем чужую сцену как начало или завершение действия."""
+    before = after = index
+    while (before > 0 and not points[before].cut
+           and points[index].at-points[before-1].at <= seconds+.05):
+        before -= 1
+    while (after+1 < len(points) and not points[after+1].cut
+           and points[after+1].at-points[index].at <= seconds+.05):
+        after += 1
+    return before, index, after
+
+
+def survey(ffmpeg, file, duration, count, calm=True, sequences=None):
+    """Последовательное декодирование и ограниченный набор миниатюр для модели."""
     rate = 4 if duration <= 240 else 2
     vf = (f"select='isnan(prev_selected_t)+gt(floor(t*{rate}+0.0001),"
           f"floor(prev_selected_t*{rate}+0.0001))',"
@@ -154,12 +192,19 @@ def survey(ffmpeg, file, duration, count, calm=True):
                 prev = points[i-1]
                 p.cut = (p.change > .19 and
                          (abs(p.color[3]-prev.color[3]) > 20 or abs(p.color[0]-prev.color[0]) > 35))
-        picks = []
-        for i in candidate_indices(points, count, calm):
+        def read(i):
             spool.seek(offsets[i])
             end = offsets[i+1] if i+1 < len(points) else None
             jpg = spool.read(end-offsets[i] if end else -1)
-            picks.append((points[i], Image.open(BytesIO(jpg)).convert('RGB')))
+            return Image.open(BytesIO(jpg)).convert('RGB')
+
+        picks = []
+        for i in candidate_indices(points, count, calm, actions=sequences is not None):
+            anchor = read(i)
+            picks.append((points[i], anchor))
+            if sequences is not None:
+                sequences.append([(points[j].at, anchor if j == i else read(j))
+                                  for j in neighbors(points, i, 1. if rate == 2 else .75)])
     return points, picks
 
 
@@ -236,6 +281,7 @@ def local_color(color, base):
             clamp(exposure+.06*darkness-.06*bright, -.16, .2)]
 
 
+LIGHT_FIELDS = ('green', 'dim', 'spot', 'haze')
 COLOR_FIELDS = ('amount', 'warmth', 'water', 'contrast', 'detail', 'exposure')
 
 
@@ -249,7 +295,13 @@ def grade_for_interval(points, start, span, original):
         selected = [min(points, key=lambda p:abs(p.at-start-span/2))]
     elif span < .25:
         selected = selected[:1]
-    target = np.array([local_color(p.color, base) for p in selected])
+    target = np.array([local_color(p.color, base) + list(p.light) for p in selected])
+    green, dim, spot, haze = target[:, 6:].T
+    target[:, 0] *= (1-.16*dim) * (1-.10*green)
+    target[:, 1] *= 1-.55*green
+    target[:, 3] *= 1-.18*dim
+    target[:, 4] *= (1-.47*haze)*(1-.26*dim)
+    target[:, 5] += .055*dim - .04*spot
     # Симметричный фильтр без задержки. Через резкую смену сцены не смешиваем.
     soft = target.copy()
     borders = [0]+[i for i, p in enumerate(selected) if i and p.cut]+[len(selected)]
@@ -263,6 +315,9 @@ def grade_for_interval(points, start, span, original):
     mid = np.median(soft, axis=0)
     mid[0] = max(mid[0], float(soft[:, 0].max())*.36)
     base.update({k:round(float(v), 4) for k, v in zip(COLOR_FIELDS, mid)})
+    def light(row):
+        return dict(zip(LIGHT_FIELDS, map(float, np.round(row[6:], 4))))
+    base["light"] = light(mid)
     if len(soft) < 2 or mid[0]<.002:
         return base
     # Для длинной записи ограничиваем объём ответа Swift. Всегда сохраняем границы.
@@ -273,7 +328,7 @@ def grade_for_interval(points, start, span, original):
             continue
         # Сила масштабируется, поэтому нулевая позиция ползунка всегда отключает базу.
         deltas = {k: round(float(x), 5) for k, x in zip(COLOR_FIELDS[1:], (v-mid)[1:])}
-        keys.append(dict(at=round(p.at, 6), cut=p.cut,
+        keys.append(dict(at=round(p.at, 6), cut=p.cut, light=light(v),
                          scale=round(float(v[0]/mid[0]), 5), **deltas))
     base['curve'] = keys
     return base

@@ -2,8 +2,20 @@ import AVFoundation
 import SwiftUI
 import UniformTypeIdentifiers
 
-// Оба режима используют одного агента, в том числе при запуске через Finder.
-func agentProcess() -> Process {
+enum AnalysisAgent: String, Codable {
+  case qwen
+  case astra = "gpt-6.3-astra"
+
+  var label: String { self == .qwen ? "Qwen · на Mac" : "GPT-6.3 Astra · облако" }
+  var troubleshooting: String {
+    self == .qwen
+      ? "Проверь локального агента и свободную память."
+      : "Проверь интернет, Codex CLI, вход через codex login и лимит Astra. Можно выбрать Qwen."
+  }
+}
+
+// Выбор относится только к текущему запуску. Документы не меняют маршрут анализа.
+func agentProcess(_ agent: AnalysisAgent) -> Process {
   let custom = UserDefaults.standard.string(forKey: "AgentDirectory")
   let root: URL
   if let custom, custom.hasPrefix("/") {
@@ -17,6 +29,8 @@ func agentProcess() -> Process {
   job.currentDirectoryURL = root
   var environment = ProcessInfo.processInfo.environment
   environment["AQUALENS_AGENT_DIR"] = root.path
+  environment["AQUALENS_AGENT"] = agent.rawValue
+  environment["AQUALENS_CODEX_CLI"] = UserDefaults.standard.string(forKey: "CodexCLIPath")
   environment["PYTHONDONTWRITEBYTECODE"] = "1"
   job.environment = environment
   return job
@@ -57,6 +71,24 @@ final class StateBox: @unchecked Sendable {
   }
 }
 @MainActor final class Studio: ObservableObject {
+  @Published var agent: AnalysisAgent = .qwen
+  var analyzeOnOpen: Bool { automatic && agent == .qwen }
+  func chooseAgent(_ next: AnalysisAgent) {
+    guard next != agent, !analyzing, progress == nil else { return }
+    if next == .astra {
+      let alert = NSAlert()
+      alert.messageText = "Использовать GPT-6.3 Astra через Codex CLI?"
+      alert.informativeText = """
+        При запуске анализа в OpenAI передаются уменьшенные кадры, замеры, описания сцен и пожелания. На кадрах могут быть лица и дата съёмки. Видео и звук целиком остаются на Mac.
+
+        Запросы расходуют лимит Codex. Для полного плана нужно от пяти запросов. Автокоррекция при открытии приостановлена. При следующем запуске снова будет выбран локальный Qwen.
+        """
+      alert.addButton(withTitle: "Выбрать Astra")
+      alert.addButton(withTitle: "Отмена")
+      guard alert.runModal() == .alertFirstButtonReturn else { return }
+    }
+    agent = next
+  }
   @Published var stamp = UserDefaults.standard.string(forKey: "stampMode") ?? "crop" {
     didSet {
       UserDefaults.standard.set(stamp, forKey: "stampMode")
@@ -82,6 +114,7 @@ final class StateBox: @unchecked Sendable {
   var savedReel: ReelOptions?
   var sourceVersions: [SourceVersion] = []
   @Published var proposal: ReelProposal?
+  @Published var showReport = false
   @Published var preview: PreviewSelection?
   @Published var limitAgent = false { didSet { if oldValue != limitAgent { discardPlan() } } }
   @Published var reel = ReelOptions() {
@@ -136,13 +169,14 @@ final class StateBox: @unchecked Sendable {
   struct Advice: Decodable {
     let profile: String, reason: String
     let curve: [GradeKey]?
+    let light: SceneLight?
     let amount, warmth, water, contrast, detail, exposure: Double
   }
   func analyze() {
     guard !editingReel else { return }
     guard let url, !analyzing, progress == nil else { return }
     if playing { toggle() }
-    let job = agentProcess()
+    let job = agentProcess(agent)
     job.arguments = [
       Bundle.main.resourceURL!.appendingPathComponent("analyze.py").path, url.path,
       String(duration),
@@ -150,7 +184,7 @@ final class StateBox: @unchecked Sendable {
     let pipe = Pipe()
     job.standardOutput = pipe
     job.standardError = FileHandle.nullDevice
-    stage = "Агент анализирует кадры…"
+    stage = "\(agent.label) · Анализ кадров…"
     analyzing = true
     // Длинная кривая может превысить буфер Pipe. Читаем параллельно с анализом.
     do {
@@ -171,14 +205,14 @@ final class StateBox: @unchecked Sendable {
         guard self.url == url else { return }
         guard job.terminationStatus == 0, let d = advice else {
           self.error =
-            "Агент не вернул настройки. Проверь доступ к видео, установку агента и свободную память. Текущая коррекция сохранена."
+            "Агент не вернул настройки. \(self.agent.troubleshooting) Текущая коррекция сохранена."
           return
         }
         self.previous = (self.profile, self.grade)
         self.profile = d.profile == "deep" ? .deep : (d.profile == "medium" ? .medium : .shallow)
         self.grade = Grade(
           amount: d.amount, warmth: d.warmth, water: d.water, contrast: d.contrast,
-          detail: d.detail, exposure: d.exposure, curve: d.curve)
+          detail: d.detail, exposure: d.exposure, curve: d.curve, light: d.light)
         self.suggestion = d.reason
         self.viewMode = 1
       }
@@ -274,6 +308,7 @@ final class StateBox: @unchecked Sendable {
     discardPlan()
     asset = a
     grade.curve = nil
+    grade.light = nil
     url = file
     time = 0
     duration = a.duration.seconds
@@ -306,7 +341,7 @@ final class StateBox: @unchecked Sendable {
     ) { [weak self] t in
       Task { @MainActor in if let self, self.playing, t.seconds.isFinite { self.time = t.seconds } }
     }
-    if automatic { analyze() }
+    if analyzeOnOpen { analyze() }
   }
 
   var split: Double { viewMode == 1 ? position : (viewMode == 0 ? 1 : 0) }
@@ -356,13 +391,7 @@ final class StateBox: @unchecked Sendable {
     panel.nameFieldStringValue = url.deletingPathExtension().lastPathComponent + "-AquaLens.mp4"
     panel.title = "Сохранить обработанное видео"
     guard panel.runModal() == .OK, let target = panel.url else { return }
-    let original = url.resolvingSymlinksInPath().standardizedFileURL
-    let dest = target.resolvingSymlinksInPath().standardizedFileURL
-    let id = try? original.resourceValues(forKeys: [.fileResourceIdentifierKey])
-      .fileResourceIdentifier
-    let other = try? dest.resourceValues(forKeys: [.fileResourceIdentifierKey])
-      .fileResourceIdentifier
-    guard dest != original, id?.isEqual(other) != true else {
+    guard !sameFile(url, target) else {
       error = "Выбери другое имя, чтобы сохранить оригинал."
       return
     }

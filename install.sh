@@ -8,12 +8,17 @@ if [[ -L "$target" ]] || { [[ -e "$target" ]] && [[ "$(plutil -extract CFBundleI
     exit 1
 fi
 
-./src/build.sh
-codesign --verify --deep --strict AquaLens.app
+# Сборка сразу во временной скрытой папке. Не оставляем ещё один
+# пакет приложения в проекте, который мог бы появиться в поиске macOS.
 stage="$(mktemp -d /Applications/.AquaLens.XXXXXXXX)"
-ditto AquaLens.app "$stage/AquaLens.app"
+cleanup_stage() {
+    if [[ -d "$stage" && ! -L "$stage" && "$stage" == /Applications/.AquaLens.???????? ]]; then
+        /bin/rm -rf -- "$stage"
+    fi
+}
+trap cleanup_stage EXIT
+AQUALENS_BUILD_APP="$stage/AquaLens.app" ./src/build.sh
 codesign --verify --deep --strict "$stage/AquaLens.app"
-diff -qr AquaLens.app "$stage/AquaLens.app"
 
 # Подменяем пакет целиком. При ошибке замены старая версия остаётся на месте.
 swift -module-cache-path "${TMPDIR:-/tmp}/AquaLensModules" - "$stage" "$target" <<'SWIFT'

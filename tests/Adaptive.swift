@@ -14,6 +14,10 @@ import Foundation
       curve: [
         key(12, 0.5, -0.2), key(14, 1.5, 0.2), key(18, 0.1, -0.4, cut: true),
       ])
+    let difficult = SceneLight(green: 1, dim: 1, spot: 1, haze: 0.2)
+    grade.curve?[0].light = .clear
+    grade.curve?[1].light = difficult
+    grade.curve?[2].light = .clear
     let data = try JSONEncoder().encode(grade)
     let copy = try JSONDecoder().decode(Grade.self, from: data)
     precondition(copy == grade)
@@ -23,6 +27,9 @@ import Foundation
     precondition(copy.resolved(at: 17.999).amount == 1)
     precondition(copy.resolved(at: 18).exposure == -0.4)
     precondition(copy.resolved(at: 31) == copy.resolved(at: 18))
+    precondition(middle.light == SceneLight(green: 0.5, dim: 0.5, spot: 0.5, haze: 0.1))
+    precondition(copy.resolved(at: 17.999).light == difficult)
+    precondition(copy.resolved(at: 18).light == .clear)
     grade.amount = 0
     precondition(grade.resolved(at: 13).amount == 0)
     precondition(Grade.dive.resolved(at: 0) == Grade.dive)
@@ -44,6 +51,23 @@ import Foundation
     precondition(pixel(engine.filter(frame, grade)) == [10, 40, 43, 255])
     let dark = pixel(engine.filter(frame, .dive))
     precondition(dark[1] > 8 && dark[2] > 8, "Потеря деталей в тенях")
+    func changed(_ a: [UInt8], _ b: [UInt8]) -> Int {
+      zip(a, b).reduce(0) { $0 + abs(Int($1.0) - Int($1.1)) }
+    }
+    var night = Grade.dive
+    night.light = SceneLight(green: 0, dim: 1, spot: 1, haze: 0)
+    let actual = pixel(frame)
+    precondition(changed(actual, pixel(engine.filter(frame, night))) < changed(actual, dark))
+    let lamp = CIImage(color: CIColor(red: 0.83, green: 0.92, blue: 0.82)).cropped(to: frame.extent)
+    precondition(
+      changed(pixel(lamp), pixel(engine.filter(lamp, night)))
+        < changed(pixel(lamp), pixel(engine.filter(lamp, .dive))))
+    let green = CIImage(color: CIColor(red: 0.11, green: 0.58, blue: 0.36)).cropped(
+      to: frame.extent)
+    var water = Grade.dive
+    water.light = SceneLight(green: 1, dim: 0, spot: 0, haze: 0)
+    precondition(
+      changed(pixel(engine.filter(green, water)), pixel(engine.filter(green, .dive))) > 1)
     let guide = ZoneGuide(
       focus: "single", accent: "warm", box: [0, 0.2, 1, 0.5], reef: [],
       center: 1, subjectPower: 0.85, reefPower: 0.4)

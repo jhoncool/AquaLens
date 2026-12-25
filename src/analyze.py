@@ -1,4 +1,4 @@
-"""Локальная коррекция и запросы к Qwen через Pi."""
+"""Анализ кадров. По умолчанию используется локальный Qwen через Pi."""
 
 import json
 import math
@@ -11,6 +11,7 @@ import tempfile
 
 from PIL import Image
 
+import astra
 from survey import grade_for_interval, survey
 
 
@@ -70,40 +71,55 @@ def parse_grade(d):
 
 
 def ask(skill, prompt, sheets, parse, timeout=180):
-    """Один локальный вызов. Исходники и имена файлов остаются у приложения."""
+    """Маршрут задаёт только приложение, никогда не план или ответ модели."""
+    agent = os.environ.get("AQUALENS_AGENT", "qwen")
+    if agent not in ("qwen", astra.MODEL):
+        raise ValueError("Неизвестный агент")
     with tempfile.TemporaryDirectory(prefix='aqualens-') as folder:
         images = []
         for i, sheet in enumerate(sheets):
             image = Path(folder)/f'frames-{i}.jpg'
             sheet.save(image, quality=92)
-            images.append('@'+str(image))
-        cmd = [root/'llm/bin/python', root/'start.py', '--print', '--no-session', '--no-tools',
-               '--no-extensions', '--no-mcp', '--no-context-files', '--no-skills',
-               '--no-prompt-templates', '--thinking', 'off', '--system-prompt', skill,
-               *images, prompt]
-        proc = sp.Popen(cmd, stdin=sp.DEVNULL, stdout=sp.PIPE, stderr=sp.PIPE, text=True, start_new_session=True)
-        try:
-            out, _ = proc.communicate(timeout=timeout)
-        except (sp.TimeoutExpired, SystemExit, KeyboardInterrupt):
-            # Останавливаем свой процесс запуска. Он сам освобождает только свой сервер.
-            if proc.poll() is None:
-                proc.terminate()
-                proc.wait(timeout=65)
-            raise
-        if proc.returncode:
-            raise RuntimeError("Локальный агент не смог завершить анализ")
-        decoder = json.JSONDecoder()
-        for idx in reversed(range(len(out))):
-            if out[idx] == '{':
-                try:
-                    d = decoder.raw_decode(out[idx:])[0]
-                except ValueError:
-                    continue
-                if isinstance(d, dict):
-                    result = parse(d)
-                    if result is not None:
-                        return result
-        raise ValueError("Не удалось прочитать ответ агента")
+            images.append(image)
+        if agent == astra.MODEL:
+            out = astra.complete(Path(folder), images, skill, prompt, timeout)
+        else:
+            out = local_reply(skill, prompt, ['@'+str(path) for path in images], timeout)
+    return decode_reply(out, parse)
+
+
+def local_reply(skill, prompt, images, timeout):
+    cmd = [root/'llm/bin/python', root/'start.py', '--print', '--no-session', '--no-tools',
+           '--no-extensions', '--no-mcp', '--no-context-files', '--no-skills',
+           '--no-prompt-templates', '--thinking', 'off', '--system-prompt', skill,
+           *images, prompt]
+    proc = sp.Popen(cmd, stdin=sp.DEVNULL, stdout=sp.PIPE, stderr=sp.PIPE, text=True, start_new_session=True)
+    try:
+        out, _ = proc.communicate(timeout=timeout)
+    except (sp.TimeoutExpired, SystemExit, KeyboardInterrupt):
+        # Останавливаем свой процесс запуска. Он сам освобождает только свой сервер.
+        if proc.poll() is None:
+            proc.terminate()
+            proc.wait(timeout=65)
+        raise
+    if proc.returncode:
+        raise RuntimeError("Локальный агент не смог завершить анализ")
+    return out
+
+
+def decode_reply(out, parse):
+    decoder = json.JSONDecoder()
+    for idx in reversed(range(len(out))):
+        if out[idx] == '{':
+            try:
+                d = decoder.raw_decode(out[idx:])[0]
+            except ValueError:
+                continue
+            if isinstance(d, dict):
+                result = parse(d)
+                if result is not None:
+                    return result
+    raise ValueError("Не удалось прочитать ответ агента")
 
 
 if __name__ == '__main__':

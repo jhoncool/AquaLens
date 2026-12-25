@@ -24,7 +24,7 @@ struct SavedPlan: Codable {
   let proposal: ReelProposal
 
   init(files: [URL], options: ReelOptions, proposal: ReelProposal) throws {
-    version = 1
+    version = 2
     sources = try files.map(Source.init)
     self.options = options
     self.proposal = proposal
@@ -48,7 +48,8 @@ struct SavedPlan: Codable {
       throw Failure.message("Выбери файл плана AquaLens в формате JSON.")
     }
     let doc = try JSONDecoder().decode(SavedPlan.self, from: Data(contentsOf: url))
-    guard doc.version == 1, !doc.sources.isEmpty, Set(doc.sources).count == doc.sources.count,
+    guard (1...2).contains(doc.version), !doc.sources.isEmpty,
+      Set(doc.sources).count == doc.sources.count,
       doc.sources.allSatisfy({ !$0.name.isEmpty && !$0.name.contains("/") && $0.bytes > 0 }),
       doc.options.prompt.count <= 1000, (5...180).contains(doc.options.seconds),
       (0...1).contains(doc.options.subjectPower), (0...1).contains(doc.options.reefPower),
@@ -56,6 +57,10 @@ struct SavedPlan: Codable {
       ["hevc", "h264"].contains(doc.options.codec),
       ["cut", "slow", "fade"].contains(doc.options.ending),
       (1...30).contains(doc.proposal.shots.count), doc.proposal.summary.count <= 300,
+      doc.proposal.review?.valid != false, (doc.proposal.hero?.count ?? 0) <= 100,
+      ["fade", "slow", "cut"].contains(doc.proposal.ending),
+      ["video", "photos", "mixed"].contains(doc.options.mode),
+      (1...15).contains(doc.options.clip), (1...5).contains(doc.options.hold),
       doc.proposal.shots.allSatisfy({ doc.sources.indices.contains($0.source) && $0.isValid }),
       doc.proposal.length <= 180
     else { throw Failure.message("Формат или параметры плана не поддерживаются.") }
@@ -70,7 +75,16 @@ extension ReelProposal.Cut {
       photo ? span <= 0.151 : abs(Double(frames) / 30 - span) < 0.001,
       ["single", "school", "reef", "water"].contains(focus),
       ["warm", "cool", "neutral"].contains(accent ?? "neutral"), title.count <= 100,
-      [box, reef].allSatisfy({ a in
+      grade.light?.valid != false, (actors?.count ?? 0) <= 3,
+      [event, subject, look].compactMap({ $0 }).allSatisfy({ $0.count <= 100 }),
+      (0...100).contains(confidence ?? 0), (conditions?.count ?? 0) <= 4,
+      conditions?.allSatisfy({ $0.count <= 64 }) != false,
+      actors?.allSatisfy({ a in
+        a.box.count == 4 && a.name.count <= 64 && Actor.palettes.contains(a.palette)
+          && ["warm", "cool", "neutral"].contains(a.accent) && (0...100).contains(a.confidence)
+          && (0...1).contains(a.strength)
+      }) != false,
+      ([box, reef] + (actors ?? []).map { $0.box }).allSatisfy({ a in
         a.isEmpty
           || (a.count == 4 && a.allSatisfy { (0...1).contains($0) }
             && a[0] < a[2] && a[1] < a[3])
@@ -87,7 +101,8 @@ extension ReelProposal.Cut {
       guard curve.count <= 256 else { return false }
       var time = -1.0
       for key in curve {
-        guard key.at > time, key.at >= start - 1, key.at <= start + span + 1,
+        guard key.light?.valid != false, key.at > time, key.at >= start - 1,
+          key.at <= start + span + 1,
           (0...3).contains(key.scale),
           [key.exposure, key.contrast, key.detail, key.warmth, key.water].allSatisfy({
             abs($0) <= 2

@@ -30,10 +30,17 @@ struct ReelProposal: Codable {
     let thumbnail: Data
     let photo: Bool
     let grade: Grade
+    var actors: [Actor]? = nil
+    var event, subject, look: String?
+    var confidence: Int?
+    var lead: Bool?
+    var conditions: [String]?
   }
   let summary, ending: String
   let sound: Bool
   var shots: [Cut]
+  var hero: String?
+  var review: DirectorReport?
   var length: Double { Double(shots.reduce(0) { $0 + $1.frames }) / 30 }
 }
 
@@ -82,7 +89,12 @@ struct ScenePreview: View {
       if let thumb = NSImage(data: shot.thumbnail) {
         Image(nsImage: thumb).resizable().frame(width: 96, height: 54)
           .overlay { outline(shot.reef, .orange) }
-          .overlay { outline(shot.box, aqua) }
+          .overlay {
+            outline(shot.box, aqua)
+            ForEach(Array((shot.actors ?? []).dropFirst().enumerated()), id: \.offset) { _, actor in
+              outline(actor.box, .yellow)
+            }
+          }
           .clipShape(RoundedRectangle(cornerRadius: 5))
       }
       VStack(alignment: .leading, spacing: 5) {
@@ -243,8 +255,10 @@ struct MontageSheet: View {
   var manual: some View {
     VStack(alignment: .leading, spacing: 10) {
       Text("Свои настройки").font(.headline)
-      Text("Или нажми «Пусть агент решит». Перед экспортом увидишь план с кадрами и разметкой.")
-        .font(.callout).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
+      Text(
+        "«Пусть агент решит» запускает 5 этапов. \(s.agent.label). Быстрый режим доступен в меню «План»."
+      )
+      .font(.callout).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
       Divider()
       HStack {
         Text("Желаемая длина")
@@ -302,12 +316,18 @@ struct MontageSheet: View {
     VStack(alignment: .leading, spacing: 13) {
       HStack {
         Label("Автомонтаж", systemImage: "film.stack").font(.title2.bold())
+        AgentMenu(s: s)
         Menu("План") {
+          Button("Быстрый план · один запрос", action: s.quickPlan).disabled(!canAsk)
+          Divider()
           Button("Открыть план…", action: s.readPlan)
           Button("Сохранить план…", action: s.writePlan).disabled(s.proposal == nil)
         }.fixedSize().disabled(s.analyzing)
         Spacer()
-        Text("MP4 · 1920 × 1080 · 30 кадр/с").foregroundStyle(.secondary)
+        if s.proposal?.review != nil && !s.analyzing {
+          Button("Как собран план") { s.showReport = true }
+        }
+        Text("MP4 · 1080p · 30 кадр/с").foregroundStyle(.secondary)
       }
       Divider()
       HStack(alignment: .top, spacing: 20) {
@@ -315,13 +335,7 @@ struct MontageSheet: View {
         Divider()
         Group {
           if s.analyzing {
-            VStack(spacing: 18) {
-              ProgressView()
-              Text(s.stage).font(.headline).multilineTextAlignment(.center)
-              Text("Агент составляет план. Видео пока не экспортируется.").foregroundStyle(
-                .secondary
-              ).multilineTextAlignment(.center)
-            }.frame(maxWidth: .infinity, maxHeight: .infinity)
+            PlanningProgress(status: s.stage, agent: s.agent)
           } else if let plan = s.proposal {
             storyboard(plan)
           } else {
@@ -367,6 +381,11 @@ struct MontageSheet: View {
       }.controlSize(.large)
     }.padding(21).frame(width: 762).background(Color(red: 0.07, green: 0.10, blue: 0.14))
       .tint(aqua).preferredColorScheme(.dark)
+      .sheet(isPresented: $s.showReport) {
+        if let plan = s.proposal, let review = plan.review {
+          ReportSheet(plan: plan, report: review)
+        }
+      }
       .sheet(item: $s.preview) { item in
         CutPreview(s: s, index: item.id, cut: item.shot, url: item.url)
       }
@@ -423,6 +442,7 @@ extension Studio {
     return save.runModal() == .OK ? save.url : nil
   }
   func discardPlan() {
+    showReport = false
     preview = nil
     proposal = nil
     sourceVersions = []
@@ -441,7 +461,8 @@ extension Studio {
     runMontage(preparing: false)
   }
 
-  private func runMontage(preparing: Bool) {
+  func quickPlan() { runMontage(preparing: true, quick: true) }
+  private func runMontage(preparing: Bool, quick: Bool = false) {
     guard editingReel, !analyzing, progress == nil, !reelFiles.isEmpty, reel.prompt.count <= 1000
     else { return }
     if !preparing, proposal != nil, !checkPlan() { return }
@@ -453,6 +474,7 @@ extension Studio {
     options.stamp = stamp
     if preparing {
       guard !limitAgent || validSeconds != nil else { return }
+      options.grade = true
       options.seconds = limitAgent ? (validSeconds ?? 30) : 180
     } else if plan == nil {
       guard let seconds = validSeconds else { return }
@@ -483,39 +505,18 @@ extension Studio {
       guard let dest = chooseDestination() else { return }
       target = dest
       tmp = temporaryMovie(target)
-      let destURL = target.resolvingSymlinksInPath().standardizedFileURL
-      let id = try? destURL.resourceValues(forKeys: [.fileResourceIdentifierKey])
-        .fileResourceIdentifier
-      for source in files + [url].compactMap({ $0 }) {
-        let other = try? source.resourceValues(forKeys: [.fileResourceIdentifierKey])
-          .fileResourceIdentifier
-        guard destURL != source.resolvingSymlinksInPath().standardizedFileURL,
-          id?.isEqual(other) != true
-        else {
-          reelError = "Выбери другое имя, чтобы сохранить оригинал."
-          return
-        }
-      }
-    }
-    let job = agentProcess()
-    let pipe = Pipe()
-    job.standardOutput = pipe
-    job.standardError = FileHandle.nullDevice
-    stage = preparing ? "Подготовка кадров…" : "Подготовка монтажа…"
-    analyzing = true
-    if !preparing { result = nil }
-    pipe.fileHandleForReading.readabilityHandler = { [weak self] handle in
-      let bytes = handle.availableData
-      if bytes.isEmpty {
-        handle.readabilityHandler = nil
+      guard !(files + [url].compactMap { $0 }).contains(where: { sameFile($0, target) }) else {
+        reelError = "Выбери другое имя, чтобы сохранить оригинал."
         return
       }
-      if let text = String(data: bytes, encoding: .utf8)?.split(separator: "\n").last {
-        DispatchQueue.main.async {
-          if self?.stopping == false && self?.agentTask === job { self?.stage = String(text) }
-        }
-      }
     }
+    let job = agentProcess(plan == nil ? agent : .qwen)
+    let pipe = progressPipe(for: job)
+    stage =
+      preparing
+      ? (quick ? "Быстрый план…" : "1/5 · Исследователь · Подготовка") : "Подготовка монтажа…"
+    analyzing = true
+    if !preparing { result = nil }
     job.terminationHandler = { [weak self] proc in
       pipe.fileHandleForReading.readabilityHandler = nil
       DispatchQueue.main.async {
@@ -524,11 +525,12 @@ extension Studio {
         guard proc.terminationStatus == 0 else {
           if preparing {
             self.reelError =
-              "Не удалось получить план. Проверь установку агента и доступ к видео. Можно попробовать ещё раз."
+              "Ошибка на этапе «\(self.stage)». \(self.agent.troubleshooting)"
           } else {
             self.error =
               "Монтаж прерван на этапе «" + self.stage
-              + "». Проверь доступ к файлам, установку агента и место на диске."
+              + "». Проверь доступ к файлам и место на диске. "
+              + (plan == nil ? self.agent.troubleshooting : "")
           }
           return
         }
@@ -574,7 +576,10 @@ extension Studio {
       ).path
       let director = scripts.appendingPathComponent("director.py").path
       if preparing {
-        job.arguments = ["-B", director, "prepare", tmp.path]
+        job.arguments =
+          quick
+          ? ["-B", director, "prepare", tmp.path]
+          : ["-B", scripts.appendingPathComponent("pipeline.py").path, tmp.path, trim]
       } else if plan != nil {
         job.arguments = ["-B", director, "export", tmp.path, trim]
       } else {

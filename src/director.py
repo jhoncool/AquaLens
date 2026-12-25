@@ -16,7 +16,8 @@ from PIL import Image, ImageDraw, ImageFont
 
 from analyze import ask, here, root, stop_processing
 from survey import grade_for_interval, risk, steady_window, survey
-from reel import FPS, Moment, Shot, areas, box, render, report, zone_options
+from reel import FPS, Moment, Shot, areas, box, render, report
+from proofs import export_grade, zones_for
 
 
 def audio_level(item):
@@ -112,8 +113,15 @@ def preview(image):
     return base64.b64encode(data.getvalue()).decode("ascii")
 
 
+_LOOKALIKES = str.maketrans("ABCEHKMOPTXaceopxy", "АВСЕНКМОРТХасеорху")
+
+
 def caption(text, fallback, length):
-    # Иногда модель смешивает языки внутри названия. Не угадываем вид животного.
+    # Исправляем только визуально одинаковые латинские символы внутри русских слов.
+    if isinstance(text, str):
+        text = re.sub(r"[a-zA-Zа-яА-ЯёЁ]+",
+                      lambda m: m[0].translate(_LOOKALIKES) if re.search("[а-яА-ЯёЁ]", m[0]) else m[0], text)
+    # Остальные смешанные подписи заменяем безопасным названием.
     if (not isinstance(text, str) or not re.search("[а-яА-ЯёЁ]", text)
             or any(c.isalpha() and not re.match("[а-яА-ЯёЁ]", c) for c in text)):
         return fallback
@@ -214,15 +222,10 @@ def export_plan(inputs, options, proposal, out, trim):
         if not (0 <= src < len(inputs) and start >= 0 and span > 0
                 and start+span <= inputs[src]["duration"]+.001 and 0 < row["frames"] <= 15*FPS):
             raise ValueError("Изменился исходник")
-        grade = dict(row["grade"])
-        if not options["grade"]:
-            grade["amount"] = 0
-        if not options.get("adaptive", True):
-            grade.pop("curve", None)
-        if options["zones"]:
-            hint = {k: row[k] for k in ("focus", "box", "reef")}
-            hint["accent"] = row.get("accent", "neutral")
-            grade["zones"] = zone_options(hint, row["center"], options)
+        grade = export_grade(row, options)
+        zones = zones_for(row, options)
+        if zones:
+            grade["zones"] = zones
         m = Moment(src, row["center"], 100, "main", row["photo"], grade)
         shots.append(Shot(m, start, span, row["frames"]))
     if not shots or sum(s.frames for s in shots)>180*FPS:

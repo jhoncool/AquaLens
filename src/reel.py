@@ -42,7 +42,7 @@ def box(value):
     if not isinstance(value, list) or len(value) != 4 or not all(
             type(x) in (int, float) and math.isfinite(x) for x in value):
         return []
-    scale = 1000 if max(value) > 100 else 100
+    scale = 1 if max(value) <= 1 else 1000 if max(value) > 100 else 100
     v = [min(1, max(0, x/scale)) for x in value]
     return v if v[2]-v[0] >= .025 and v[3]-v[1] >= .025 else []
 
