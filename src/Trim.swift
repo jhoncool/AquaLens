@@ -1,6 +1,76 @@
 import AVFoundation
 import AppKit
 
+
+// Optional corrections around verified anchors in the full-length path.
+// AVFoundation can request frames out of order, so the result depends only on time.
+private struct FullMap: Decodable {
+  struct Window: Decodable {
+    let start, span: Double
+    let zones: ZoneGuide
+  }
+  let tracks: [Window]?
+}
+
+private final class FullColor: @unchecked Sendable {
+  struct Entry {
+    let start, end, duration: Double
+    let track: ZoneTrack
+
+    func weight(_ time: Double) -> Double {
+      guard time >= start, time < end else { return 0 }
+      let ramp = min(0.64, (end - start) * 0.45)
+      let up = start < 0.001 ? 1 : (time - start) / ramp
+      let down = duration - end < 0.001 ? 1 : (end - time) / ramp
+      let t = min(1, max(0, min(up, down)))
+      return t * t * (3 - 2 * t)
+    }
+  }
+
+  let entries: [Entry]
+
+  init(_ asset: AVAsset, _ grade: Grade, _ map: FullMap) throws {
+    let windows = map.tracks ?? []
+    guard windows.count <= 8 else { throw CocoaError(.fileReadCorruptFile) }
+    var items = [Entry]()
+    for window in windows {
+      let t = window.start, end = t + window.span
+      guard t >= 0, window.span > 0, window.span <= 12.001,
+        end <= asset.duration.seconds + 0.01, (t...end).contains(window.zones.center)
+      else { throw CocoaError(.fileReadCorruptFile) }
+      if let track = autoreleasepool(invoking: {
+        ZoneTrack(asset, t, window.span, grade, window.zones)
+      }) {
+        items.append(Entry(start: t, end: end, duration: asset.duration.seconds, track: track))
+      }
+    }
+    entries = items
+  }
+
+  func render(_ image: CIImage, _ time: Double) -> CIImage {
+    let active = entries.compactMap { entry -> (Entry, Double)? in
+      let weight = entry.weight(time)
+      return weight > 0 ? (entry, weight) : nil
+    }
+    if active.isEmpty { return image }
+    var result = image
+    var total = max(0.0, 1.0 - active.reduce(0.0) { $0 + $1.1 })
+    for (entry, weight) in active {
+      // A dissolve between independent corrections, always from the same base.
+      let candidate = entry.track.apply(image, time)
+      let fraction = weight / (total + weight)
+      result =
+        fraction >= 1
+        ? candidate
+        : result.applyingFilter(
+          "CIDissolveTransition",
+          parameters: [kCIInputTargetImageKey: candidate, kCIInputTimeKey: fraction])
+      total += weight
+    }
+    return result.cropped(to: image.extent)
+  }
+}
+
 @main struct Trim {
   static func main() throws {
     let args = CommandLine.arguments
@@ -46,13 +116,15 @@ import AppKit
   // Один непрерывный экспорт по временным меткам исходной видеодорожки.
   private static func fullVideo(_ path: String, _ dest: String, hevc: Bool) throws {
     let asset = AVURLAsset(url: URL(fileURLWithPath: path))
-    var correction = try JSONDecoder().decode(
-      Grade.self, from: FileHandle.standardInput.readDataToEndOfFile())
+    let data = FileHandle.standardInput.readDataToEndOfFile()
+    var correction = try JSONDecoder().decode(Grade.self, from: data)
+    let map = try JSONDecoder().decode(FullMap.self, from: data)
     correction.stamp = nil
     let url = URL(fileURLWithPath: dest)
     guard Engine.shared.kernel != nil, let input = asset.tracks(withMediaType: .video).first
     else { exit(2) }
-    let session = try exportSession(asset, correction, url, hevc: hevc)
+    let local = try FullColor(asset, correction, map)
+    let session = try exportSession(asset, correction, url, hevc: hevc, local: local.render)
     guard let composition = session.videoComposition?.mutableCopy() as? AVMutableVideoComposition
     else { exit(2) }
     composition.sourceTrackIDForFrameTiming = input.trackID

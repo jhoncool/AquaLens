@@ -104,6 +104,8 @@ def direction(inputs, samples, events, stats, options, reply):
         ev = events[k]
         shot.update(actors=actors[k], event=EVENTS[ev['event']], confidence=ev['confidence'],
                     subject=ev['subject'])
+        if ev.get('_detail') and not shot['actors']:
+            shot['_inspect'] = True
         keys.append(k)
     lead = integer(reply.get('lead'), 1, max(samples), 0)
     if lead not in keys:
@@ -132,7 +134,20 @@ def story(inputs, session, samples, events, stats):
         return direction(inputs, samples, events, stats, session.options, reply)
 
     try:
-        plan = session.consult(data, contact_sheets(samples), choose)
+        try:
+            plan = session.consult(data, contact_sheets(samples), choose)
+        except LocalReplyError:
+            if len(notes) <= 16 or not wanted:
+                raise
+            session.progress('Повторная проверка порядка основных сцен')
+            # Limit the second request to the ranked subset. Keep the same IDs.
+            subset = {k:samples[k] for k in wanted}
+            brief = dict(data, notes=[n for n in notes if n['id'] in subset], compact=True)
+            def choose_subset(reply):
+                return choose(dict(reply, cuts=[r for r in array(reply.get('cuts'))
+                                   if integer(r.get('id') if isinstance(r, dict) else r,
+                                              1, max(samples), 0) in subset]))
+            plan = session.consult(brief, contact_sheets(subset), choose_subset)
     except (LocalReplyError, ValueError):
         # Только автоматический обзор. Отмена, тайм-аут и пожелания автора не игнорируются.
         if not wanted:

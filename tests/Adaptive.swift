@@ -129,6 +129,75 @@ import Foundation
       center: 1, subjectPower: 0.85, reefPower: 0.4)
     precondition(guide.rect(guide.box)?.height == 0.3)
     precondition(guide.rect([0, 0, 2, 1]) == nil && guide.rect([.nan, 0, 1, 1]) == nil)
-    print("Проверены цвет, тени, границы, интерполяция, сброс и обе программы Core Image.")
+    // Strong step edge next to flat water. Outside the first two pixels
+    // sharpening and color recovery must not leave a broad warm band.
+    let area = CGRect(x: 0, y: 0, width: 960, height: 64)
+    func field(_ color: CIColor) -> CIImage {
+      CIImage(color: color).cropped(to: area)
+    }
+    func read(_ image: CIImage, _ x: Int) -> [Int] {
+      var rgba = [UInt8](repeating: 0, count: 4)
+      engine.context.render(
+        image, toBitmap: &rgba, rowBytes: 4,
+        bounds: CGRect(x: x, y: 32, width: 1, height: 1), format: .RGBA8, colorSpace: engine.space)
+      return rgba.map(Int.init)
+    }
+    let waterSide = field(CIColor(red: 0.001, green: 0.626, blue: 0.714))
+    let silhouette = field(CIColor(red: 0.001, green: 0.464, blue: 0.531))
+      .cropped(to: CGRect(x: 0, y: 0, width: 480, height: 64)).composited(over: waterSide)
+    var school = Grade.dive
+    school.light = SceneLight(green: 0, dim: 0, spot: 0, haze: 0.15, blue: 0.17)
+    let graded = engine.filter(silhouette, school)
+    let reference = read(graded, 530)
+    for x in 482...500 {
+      let p = read(graded, x)
+      precondition((0..<3).allSatisfy { abs(p[$0] - reference[$0]) <= 5 }, "Ореол со стороны воды")
+    }
+    precondition(read(graded, 460)[1] + 20 < reference[1])
+    // A mild sharpening ridge recorded on the bright side of an edge
+    // should not turn into a white outline when red is reconstructed.
+    let sandSide = field(CIColor(red: 0, green: 0.718, blue: 0.886))
+    let body = field(CIColor(red: 0, green: 0.43, blue: 0.455))
+      .cropped(to: CGRect(x: 0, y: 0, width: 480, height: 64)).composited(over: sandSide)
+    let ridge = field(CIColor(red: 0, green: 0.796, blue: 0.882))
+      .cropped(to: CGRect(x: 480, y: 0, width: 2, height: 64)).composited(over: body)
+    var ray = Grade.dive
+    ray.light = SceneLight(green: 0, dim: 0, spot: 0, haze: 0, blue: 0.21)
+    let rayImage = engine.filter(ridge, ray)
+    func luma(_ x: Int) -> Int {
+      let p = read(rayImage, x)
+      return (21 * p[0] + 72 * p[1] + 7 * p[2]) / 100
+    }
+    precondition(max(luma(480), luma(481)) - luma(520) < 20, "Усилена светлая кромка")
+    precondition(luma(520) - luma(450) > 35, "Потеряна граница силуэта")
+    precondition(ColorPart.kernel != nil, "Не удалось собрать фильтр деталей")
+    let part = ColorPart(
+      owner: 1, part: "body", palette: "amber", rgb: [0.7, 0.55, 0.33],
+      box: [0.0, 0.0, 1, 1], strength: 0.8)
+    let protect = ColorPart(
+      owner: 1, part: "protect", palette: "silver", rgb: [0.7, 0.55, 0.33],
+      box: [0.0, 0.0, 1, 1], strength: 0.65)
+    let track = CGRect(x: 0.2, y: 0.1, width: 0.45, height: 0.8)
+    let blank = ZoneTrack.black.clampedToExtent().cropped(to: area)
+    let gold = field(CIColor(red: 0.7, green: 0.55, blue: 0.33))
+    let masks = ColorPart.mask(gold, [part, part, protect], track, blank)
+    let inside = read(masks, 400)
+    precondition(abs(inside[0] - 204) < 4 && abs(inside[1] - 166) < 4 && inside[2] == 0)
+    precondition(read(masks, 156)[0] == 0 && read(masks, 770)[0] == 0)
+    let other = ColorPart.mask(waterSide, [part], track, blank)
+    precondition(read(other, 400)[0] == 0, "Контур не должен красить воду")
+    precondition(ReefBalance.kernel != nil, "Не удалось собрать фильтр рифа")
+    let empty = read(ReefBalance.map(waterSide)!, 400)
+    precondition(empty.prefix(3).allSatisfy { $0 <= 1 }, "Гладкая вода принята за коралл")
+    let stripes = Data(
+      (0..<(side * side)).flatMap { i -> [UInt8] in
+        (i % side) % 8 < 4 ? [36, 112, 151, 255] : [114, 182, 214, 255]
+      })
+    let branches = CIImage(
+      bitmapData: stripes, bytesPerRow: 4 * side, size: CGSize(width: side, height: side),
+      format: .RGBA8, colorSpace: engine.space)
+    let evidence = pixel(ReefBalance.map(branches)!)
+    precondition(evidence[0] > 32 && evidence[1] > 32, "Не найдены тени и светлые ветви")
+    print("Проверены границы, свет, интерполяция и раздельные маски Core Image.")
   }
 }

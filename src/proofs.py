@@ -11,12 +11,15 @@ from reel import FPS, zone_options
 
 
 def zones_for(shot, options):
-    if not options.get("zones", True):
+    if not options.get("zones", True) or shot.get("grade", {}).get("amount") == 0:
         return None
     hints = {key: shot[key] for key in ("focus", "box", "reef")}
     hints["accent"] = shot.get("accent", "neutral")
     if shot.get("actors"):
         hints["actors"] = shot["actors"]
+    for name in ("habitat", "layers"):
+        if shot.get(name):
+            hints[name] = shot[name]
     return zone_options(hints, shot["center"], options)
 
 

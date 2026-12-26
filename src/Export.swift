@@ -9,7 +9,10 @@ enum Failure: LocalizedError {
   }
 }
 
-func exportSession(_ asset: AVAsset, _ grade: Grade, _ dest: URL, hevc: Bool = false) throws
+func exportSession(
+  _ asset: AVAsset, _ grade: Grade, _ dest: URL, hevc: Bool = false,
+  local: (@Sendable (CIImage, Double) -> CIImage)? = nil
+) throws
   -> AVAssetExportSession
 {
   guard
@@ -21,7 +24,7 @@ func exportSession(_ asset: AVAsset, _ grade: Grade, _ dest: URL, hevc: Bool = f
   s.outputURL = dest
   s.outputFileType = .mp4
   s.shouldOptimizeForNetworkUse = true
-  s.videoComposition = Engine.shared.composition(asset) { (grade, 0) }
+  s.videoComposition = Engine.shared.composition(asset, local: local) { (grade, 0) }
   return s
 }
 // Создаём временный файл рядом с результатом и заменяем выбранную копию только после успешного экспорта.

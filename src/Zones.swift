@@ -32,12 +32,134 @@ struct Actor: Codable, Equatable {
   }
 }
 
+// One measured color key. Coordinates are local to the owner's anchor box.
+// 0 identifies the habitat. Other owners are 1-based indices into the final cast.
+struct ColorPart: Codable, Equatable {
+  let owner: Int
+  let part, palette: String
+  let rgb, box: [Double]
+  let strength: Double
+
+  static func valid(_ parts: [ColorPart]?, actors: Int, reef: [Double], habitat: String?) -> Bool {
+    guard ["none", "reef", "wreck"].contains(habitat ?? "none") else { return false }
+    if habitat == "none" && !reef.isEmpty { return false }
+    if let habitat, habitat != "none" && reef.isEmpty { return false }
+    guard let parts else { return true }
+    guard parts.count <= 12, (0...3).contains(actors) else { return false }
+    var counts = [Int](repeating: 0, count: actors + 1)
+    for key in parts {
+      guard counts.indices.contains(key.owner), counts[key.owner] < 3,
+        key.rgb.count == 3, key.box.count == 4, key.box[0] < key.box[2], key.box[1] < key.box[3],
+        (key.rgb + key.box + [key.strength]).allSatisfy({ (0...1).contains($0) }),
+        Actor.palettes.contains(key.palette) || key.palette == "relief"
+      else { return false }
+      if key.owner == 0 {
+        guard !reef.isEmpty, ["metal", "coral", "protect"].contains(key.part),
+          key.part != "metal" || habitat == "wreck"
+        else { return false }
+      } else if !["body", "mark", "protect"].contains(key.part) {
+        return false
+      }
+      counts[key.owner] += 1
+    }
+    return true
+  }
+
+  // The three channels are body/surface, protected markings and fine colored details.
+  // Competing pins take the maximum. Overlap never multiplies saturation.
+  static let kernel = CIColorKernel(
+    source: """
+      vec3 matchPin(vec3 p, vec2 uv, vec4 region, vec4 target) {
+        if (target.w == 0.0) return vec3(0.0);
+        vec2 pos = (uv-region.xy)/max(vec2(0.0001),region.zw-region.xy);
+        float interior = smoothstep(0.0,0.22,min(min(pos.x,pos.y),min(1.0-pos.x,1.0-pos.y)));
+        vec3 diff = p-target.rgb;
+        float dy = dot(diff,vec3(0.2126,0.7152,0.0722));
+        vec2 dc = vec2(diff.r-diff.g,diff.b-diff.g);
+        float distance = dot(dc,dc)+0.21*dy*dy;
+        float weight = (1.0-smoothstep(0.0010,0.018,distance))*interior;
+        if (target.w < 0.0) return vec3(0.0,-target.w*weight,0.0);
+        if (target.w > 1.0) return vec3(0.0,0.0,(target.w-1.0)*weight);
+        return vec3(target.w*weight,0.0,0.0);
+      }
+      kernel vec4 parts(__sample p, vec2 dims, vec4 a, vec4 c0, vec4 b, vec4 c1,
+                        vec4 c, vec4 c2) {
+        vec2 uv = destCoord()/dims;
+        uv.y = 1.0-uv.y;
+        vec3 first = max(matchPin(p.rgb,uv,a,c0),matchPin(p.rgb,uv,b,c1));
+        return vec4(max(first,matchPin(p.rgb,uv,c,c2)),1.0);
+      }
+      """)
+
+  func region(_ track: CGRect) -> CIVector {
+    CIVector(
+      x: track.minX + track.width * box[0], y: track.minY + track.height * box[1],
+      z: track.minX + track.width * box[2], w: track.minY + track.height * box[3])
+  }
+
+  static func mask(
+    _ image: CIImage, _ keys: [ColorPart], _ track: CGRect?, _ blank: CIImage
+  ) -> CIImage {
+    guard let track, !keys.isEmpty else { return blank }
+    let rect = image.extent
+    let zero = CIVector(x: 0, y: 0, z: 0, w: 0)
+    var args: [Any] = [image, CIVector(x: rect.width, y: rect.height)]
+    for i in 0..<3 {
+      guard i < keys.count else {
+        args += [zero, zero]
+        continue
+      }
+      let key = keys[i]
+      let roi = key.region(track)
+      let weight: Double
+      switch key.part {
+      case "protect": weight = -key.strength
+      case "mark", "coral": weight = 1 + key.strength
+      default: weight = key.strength
+      }
+      args += [roi, CIVector(x: key.rgb[0], y: key.rgb[1], z: key.rgb[2], w: weight)]
+    }
+    return kernel?.apply(extent: rect, arguments: args) ?? blank
+  }
+}
+
+// Require the same residual blue on textured midtones and bright tips.
+// The low-resolution map estimates local support only. Color is always
+// corrected on the original pixel, with no gain in luminance.
+enum ReefBalance {
+  static let kernel = CIColorKernel(
+    source: """
+      kernel vec4 support(__sample p, __sample nearby) {
+        float reliefWeight=smoothstep(0.006,0.033,dot(abs(p.rgb-nearby.rgb),vec3(0.21,0.72,0.07)));
+        float blueBias=smoothstep(0.035,0.14,p.g-p.r)*smoothstep(-0.006,0.055,p.b-p.g);
+        float mid=smoothstep(0.14,0.28,p.g)*(1.0-smoothstep(0.53,0.70,p.g));
+        float lit=smoothstep(0.50,0.69,p.g)*(1.0-smoothstep(0.86,0.97,p.g));
+        return vec4(reliefWeight*vec3(blueBias*mid,blueBias*lit,mid+lit),1.0);
+      }
+      """)
+
+  static func map(_ image: CIImage) -> CIImage? {
+    let rect = image.extent
+    let k = min(1.0, 384 / max(rect.width, rect.height))
+    let down = CGAffineTransform(scaleX: k, y: k)
+    // Clamp before downsampling. Otherwise transparent border pixels can
+    // look like bright texture, especially for fractional preview sizes.
+    let small = image.clampedToExtent().transformed(by: down)
+    let smooth = small.applyingGaussianBlur(sigma: 1.1)
+    let samples = kernel?.apply(extent: rect.applying(down).integral, arguments: [small, smooth])
+    return samples?.clampedToExtent().applyingGaussianBlur(sigma: 6.8)
+      .transformed(by: CGAffineTransform(scaleX: 1 / k, y: 1 / k)).cropped(to: rect)
+  }
+}
+
 struct ZoneGuide: Decodable {
   let focus: String
   let accent: String?
   let box, reef: [Double]
   let center, subjectPower, reefPower: Double
   var actors: [Actor]? = nil
+  var habitat: String? = nil
+  var layers: [ColorPart]? = nil
 
   func rect(_ v: [Double]) -> CGRect? {
     guard v.count == 4, v.allSatisfy({ (0...1).contains($0) }),
@@ -56,7 +178,7 @@ final class ZoneTrack: @unchecked Sendable {
     let reef: CGRect?
     let mask: CIImage?
     let contour: CGRect?
-    let certainty: Double
+    let certainty, reefCertainty: Double
   }
 
   private struct Outline {
@@ -125,10 +247,14 @@ final class ZoneTrack: @unchecked Sendable {
   init?(_ asset: AVAsset, _ start: Double, _ span: Double, _ grade: Grade, _ g: ZoneGuide) {
     let box = g.subjectPower > 0 || g.reefPower > 0 ? g.rect(g.box) : nil
     let reef = g.reefPower > 0 ? g.rect(g.reef) : nil
-    guard Self.kernel != nil, box != nil || reef != nil, span > 0 else { return nil }
+    guard Self.kernel != nil, box != nil || reef != nil, span > 0,
+      ColorPart.valid(g.layers, actors: g.actors?.count ?? 0, reef: g.reef, habitat: g.habitat)
+    else { return nil }
     guide = g
-    blueCast = min(1, max(0, ((grade.light?.blue ?? 0) - 0.08) / 0.25))
-      * (1 - (grade.light?.poolOfLight ?? 0))
+    let light = grade.resolved(at: g.center).light
+    blueCast =
+      min(1, max(0, ((light?.blue ?? 0) - 0.08) / 0.25))
+      * (1 - (light?.poolOfLight ?? 0))
     let gen = AVAssetImageGenerator(asset: asset)
     gen.appliesPreferredTrackTransform = true
     gen.maximumSize = CGSize(width: 704, height: 704)
@@ -196,7 +322,8 @@ final class ZoneTrack: @unchecked Sendable {
             values[j].append(
               Sample(
                 at: at, rect: animal?.rect, reef: bottom?.rect, mask: outline?.mask,
-                contour: outline?.bounds, certainty: animal?.certainty ?? 0))
+                contour: outline?.bounds, certainty: animal?.certainty ?? 0,
+                reefCertainty: bottom?.certainty ?? 0))
           }
         }
       }
@@ -306,7 +433,7 @@ final class ZoneTrack: @unchecked Sendable {
     used.insert(best)
     let ci = CIImage(cvPixelBuffer: mask, options: [.colorSpace: NSNull()])
     return Outline(
-      mask: ci.clampedToExtent().applyingGaussianBlur(sigma: 3.8).cropped(to: ci.extent),
+      mask: ci.clampedToExtent().applyingGaussianBlur(sigma: 1.65).cropped(to: ci.extent),
       bounds: bestBounds)
   }
 
@@ -315,7 +442,8 @@ final class ZoneTrack: @unchecked Sendable {
       kernel vec4 ocean(__sample p, __sample local, __sample broad, __sample left, __sample right,
           vec4 roi, vec4 coral, vec2 dims, float fraction, float validity, float single,
           float strength, float reefPower, float accent, float mini, vec4 tint, __sample under,
-          float neutralRecovery) {
+          float neutralRecovery, __sample detailKeys, __sample terrainKeys, float wreck,
+          __sample reefCast) {
         vec2 uv=destCoord()/dims;
         uv.y=1.0-uv.y;
         vec2 sd=min(uv-roi.xy,roi.zw-uv);
@@ -323,42 +451,71 @@ final class ZoneTrack: @unchecked Sendable {
         float group=smoothstep(-0.045,0.055,min(sd.x,sd.y));
         float bottom=smoothstep(-0.09,0.080,min(rd.x,rd.y));
         float y=dot(p.rgb,vec3(0.2126,0.7152,0.0722));
-        float bg=dot(broad.rgb,vec3(0.2126,0.7152,0.0722));
-        float edge=clamp(y-bg,-0.085,0.085);
-        float textureWeight=smoothstep(0.004,0.048,abs(local.g-broad.g)+abs(edge)*0.5);
-        float deepBlue=smoothstep(0.09,0.36,broad.b-broad.r);
+        float fine = y-dot(local.rgb,vec3(0.2126,0.7152,0.0722));
+        float edge=clamp(fine,-0.032,0.032);
+        float textureWeight=smoothstep(0.006,0.038,abs(fine));
+        float deepBlue=smoothstep(0.075,0.27,p.b-p.r);
         float visible=smoothstep(0.055,0.22,y)*(1.0-smoothstep(0.73,0.965,y));
-        float approximate=group*(0.20+0.80*textureWeight)*(1.0-0.94*deepBlue);
-        float selected=mix(left.r,right.r,fraction);
+        float approximate=group*(0.12+0.88*textureWeight)*(1.0-0.98*deepBlue);
+        float selected=smoothstep(0.24,0.90,mix(left.r,right.r,fraction));
         // При неуверенном контуре маленькой рыбы поддерживаем видимые жёлтые детали.
         float gold=smoothstep(0.095,0.26,min(local.r,local.g)-local.b)
                   *(1.0-smoothstep(0.07,0.22,local.r-local.g));
         float close=smoothstep(-0.26,0.025,min(sd.x,sd.y));
         float fallback=max(0.28*approximate,mini*max(accent,0.0)*gold*close*0.78);
-        float mask=mix(approximate,selected+(1.0-validity)*fallback,single);
+        float accentKey=max(detailKeys.r,detailKeys.b);
+        float weak=group*accentKey*(1.0-deepBlue*(1.0-0.72*textureWeight));
+        float mask=mix(max(approximate,0.70*weak),
+                       selected+(1.0-validity)*max(fallback,0.48*weak),single);
         float subject=clamp(mask*strength,0.0,1.0);
-        float reef=bottom*(1.0-mask)*(1.0-deepBlue)*(0.25+0.75*textureWeight)*reefPower;
+        float reef=bottom*(1.0-clamp(mask,0.0,1.0))*reefPower;
         vec3 chroma=p.rgb-vec3(y);
         float sat=max(max(p.r,p.g),p.b)-min(min(p.r,p.g),p.b);
         float room=1.0-smoothstep(0.13,0.53,sat);
-        float warm=max(0.0,accent)*(1.0-smoothstep(0.045,0.29,broad.b-broad.r))
+        // A warm body need not have warm fins. Local hue must agree with the
+        // proposed accent. Pale bars and dark seams keep their own tone.
+        float warmEvidence=smoothstep(0.002,0.108,max(p.r,p.g)-p.b);
+        float coolEvidence=smoothstep(0.012,0.15,p.b-min(p.r,p.g));
+        float warm=max(0.0,accent)*warmEvidence
                    *(1.0-0.55*smoothstep(0.095,0.32,broad.r-broad.b));
-        float cool=max(0.0,-accent);
-        vec3 hue=vec3(0.011,0.003,-0.009)
-            + warm*vec3(0.071,0.026,-0.072) + cool*vec3(-0.020,0.005,0.025);
-        vec3 shape=chroma*0.60*room*tint.w + hue*room + vec3(0.022+edge*0.46);
-        shape+=tint.rgb*room*smoothstep(0.02,0.16,sat);
-        shape+=mini*gold*max(accent,0.0)*vec3(0.22,-0.045,0.0);
+        float cool=max(0.0,-accent)*coolEvidence;
+        vec3 hue=warm*vec3(0.050,0.020,-0.052) + cool*vec3(-0.016,0.004,0.020);
+        float separation=clamp((y-0.42)*0.12,-0.026,0.026);
+        vec3 shape=chroma*0.55*room*tint.w + hue*room + vec3(0.008+separation+edge*0.43);
+        shape+=tint.rgb*room*(warm+cool)*smoothstep(0.02,0.16,sat);
+        shape+=mini*gold*max(accent,0.0)*vec3(0.13,-0.022,0.0);
         // Keep bright, pale markings from turning cyan when the red channel is lost.
-        float pale=smoothstep(0.33,0.80,y)*smoothstep(0.03,0.24,p.b-p.r);
-        shape-=pale*chroma*0.99*max(accent,0.0);
+        float pale=smoothstep(0.46,0.82,y)*smoothstep(0.03,0.24,p.b-p.r);
+        shape-=pale*chroma*0.86*max(accent,0.0)*(1.0-detailKeys.b);
         // Neutral foreground objects share the cast of the surrounding water.
         // Reduce that cast on the tracked subject, not across its bounding box.
         float sharedTint = smoothstep(0.04,0.30,p.b-p.r)*smoothstep(0.0,0.14,p.b-p.g);
-        float restore = neutralRecovery*sharedTint*single;
-        shape = mix(shape, vec3(0.046+edge*0.47)-0.67*chroma, restore);
+        float restore=neutralRecovery*sharedTint*single*(1.0-detailKeys.b);
+        shape=mix(shape,vec3(0.029+edge*0.35)-0.67*chroma,restore);
+        float keyGain=(0.64*detailKeys.r+0.93*detailKeys.b)*(1.0-0.75*restore);
+        shape+=room*chroma*min(0.94,keyGain)+vec3(0.50*edge*accentKey);
+        shape=mix(shape,-0.52*chroma*pale,detailKeys.g);
         vec3 change=subject*shape;
-        change+=reef*(chroma*0.36*room+vec3(0.016,0.005,-0.013)*room+vec3(edge*0.42));
+        // Separate living pigment from pale tips, flat water and unlit cavities.
+        float pigment=smoothstep(0.015,0.10,sat)*(1.0-smoothstep(0.55,0.82,sat));
+        float tips=smoothstep(0.53,0.81,y)*(1.0-smoothstep(0.08,0.26,sat));
+        float sceneKey=max(terrainKeys.r,terrainKeys.b);
+        float surface=max((1.0-deepBlue)*(0.23+0.77*textureWeight),
+                          sceneKey*(1.0-deepBlue*(0.94-0.74*textureWeight)));
+        float sharedFraction=(reefCast.r+reefCast.g)/max(0.001,reefCast.b);
+        float density=smoothstep(0.035,0.165,reefCast.r)*smoothstep(0.018,0.11,reefCast.g);
+        float sharedBlue=density*smoothstep(0.39,0.78,sharedFraction)
+                  *smoothstep(-0.02,0.105,p.g-p.r)*smoothstep(-0.10,0.04,p.b-p.g)
+                  *(1.0-smoothstep(0.23,0.46,p.b-p.g));
+        float life=room*pigment*(1.0-tips)*(1.0-sharedBlue);
+        vec3 coralBoost=chroma*life*(0.91+1.12*terrainKeys.b)
+                       +vec3(0.014,0.004,-0.011)*warmEvidence*life+vec3(edge*0.54);
+        float relief=clamp((y-0.46)*0.38,-0.068,0.055)+edge*0.72;
+        vec3 metal=vec3(relief*(0.88+0.64*terrainKeys.r))-chroma*0.10;
+        vec3 surfaceBoost=mix(coralBoost,metal,wreck*(1.0-terrainKeys.b));
+        vec3 residual=vec3(clamp(p.g-p.r,0.0,0.31),0.0,-clamp(p.b-p.g,0.0,0.19));
+        residual-=dot(residual,vec3(0.2126,0.7152,0.0722));
+        change+=reef*(1.0-terrainKeys.g)*(surface*surfaceBoost+1.13*sharedBlue*residual);
         // All actors are graded from the same base. Do not stack their tints on overlap.
         float coverage=clamp(mask*min(1.0,strength*4.0),0.0,1.0);
         return vec4(clamp(mix(under.rgb,p.rgb,coverage)+visible*change,0.0,1.0),p.a);
@@ -377,7 +534,7 @@ final class ZoneTrack: @unchecked Sendable {
       let bottom = j == tracks.count - 1 ? (reef ?? guide.reefPower) : 0
       let accent = j == 0 ? (tone ?? actor?.accent ?? guide.accent) : actor?.accent
       if power > 0 || bottom > 0 {
-        result = layer(image, time, result, tracks[j], power, bottom, accent, actor)
+        result = layer(image, time, result, j, power, bottom, accent, actor)
       }
     }
     return result
@@ -385,9 +542,10 @@ final class ZoneTrack: @unchecked Sendable {
 
   private func layer(
     _ image: CIImage, _ time: Double, _ under: CIImage,
-    _ samples: [Sample], _ subject: Double, _ reef: Double,
+    _ track: Int, _ subject: Double, _ reef: Double,
     _ hue: String?, _ actor: Actor?
   ) -> CIImage {
+    let samples = tracks[track]
     let rect = image.extent
     let index = samples.firstIndex { $0.at >= time } ?? samples.count - 1
     let a = samples[max(0, index - 1)]
@@ -438,14 +596,32 @@ final class ZoneTrack: @unchecked Sendable {
     let accent = hue == "warm" ? 1.0 : hue == "cool" ? -1.0 : 0.0
     let small = guide.rect(actor?.box ?? guide.box).map { $0.width * $0.height < 0.15 } ?? false
     let neutral = actor?.palette == "silver" ? 0.85 : (actor?.palette == "natural" ? 0.57 : 0)
+    let blank = Self.black.clampedToExtent().cropped(to: rect)
+    let terrain = lerp(a.reef, b.reef)
+    let certainty = a.reefCertainty * (1 - f) + b.reefCertainty * f
+    let parts = guide.layers ?? []
+    let animal =
+      subject > 0
+      ? ColorPart.mask(
+        image, parts.filter { $0.owner == track + 1 }, focus, blank) : blank
+    let habitat =
+      reef > 0
+      ? ColorPart.mask(
+        image, parts.filter { $0.owner == 0 }, terrain, blank) : blank
+    let hasCoral =
+      reef > 0 && guide.habitat == "reef"
+      && parts.contains { $0.owner == 0 && $0.part == "coral" }
+    let balance = hasCoral ? ReefBalance.map(image) ?? blank : blank
     let args: [Any] = [
-      image, cl.applyingGaussianBlur(sigma: scale * 1.6).cropped(to: rect),
-      cl.applyingGaussianBlur(sigma: scale * 6).cropped(to: rect), fit(lhs, rhs, fraction),
+      image, cl.applyingGaussianBlur(sigma: max(0.65, scale * 0.88)).cropped(to: rect),
+      cl.applyingGaussianBlur(sigma: max(1.25, scale * 2.6)).cropped(to: rect),
+      fit(lhs, rhs, fraction),
       fit(rhs, lhs, 1 - fraction),
-      vector(focus), vector(lerp(a.reef, b.reef)), CIVector(x: rect.width, y: rect.height),
+      vector(focus), vector(terrain), CIVector(x: rect.width, y: rect.height),
       fraction, valid, guide.focus == "single" ? 1.0 : 0.0,
-      subject * confidence, reef, accent, small ? 1.0 : 0.0,
+      subject * confidence, reef * certainty, accent, small ? 1.0 : 0.0,
       actor?.tint ?? CIVector(x: 0, y: 0, z: 0, w: 1), under, blueCast * neutral,
+      animal, habitat, guide.habitat == "wreck" ? 1.0 : 0.0, balance,
     ]
     return Self.kernel?.apply(extent: rect, arguments: args) ?? under
   }

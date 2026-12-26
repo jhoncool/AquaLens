@@ -11,6 +11,11 @@ Choose a base profile for the observed color loss. Use shallow for mild, medium 
 
 Required fields are profile ("shallow", "medium" or "deep"), integer amount 0…100, warmth −50…50, water −50…50, contrast 0…90, detail 0…60, exposure −40…40, and reason in Russian.
 
+## Mapping for color correction only, when requested
+
+Return the base settings above and a picks array. For each numbered view in reading order (first is 1) locate the main subject and nearby reef or wreck, if visible. Use focus single, school, reef or water. For a wreck put the visible hull in reef. Use percentages of the actual image excluding padding and labels, [left,top,right,bottom]. Use [] for absent, doubtful or out-of-view targets. Avoid boxes on sand, blue water and lamp glare. Do not make cuts. Example entry
+{"index":1,"focus":"single","box":[12,27,40,59],"reef":[0,63,100,95]}
+
 ## Only for an editing request
 
 Add picks to the same object. Each source is analyzed individually. Compare adjacent thumbnails to distinguish a real encounter from a camera pan. Avoid sudden motion, bubbles, blur, empty views, muddy water and similar angles unless the author requests them. Do not invent events between samples. Respect the mode, pace and time budget. If a requested animal is absent, say so in reason and pick the closest suitable material.

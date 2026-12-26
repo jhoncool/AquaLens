@@ -171,7 +171,7 @@ def review_actions(shots, stats, fingerprints):
         actions = list(trims[i])
         if s['grade']['amount'] > .22:
             actions.append('soften')
-        if s['actors']:
+        if s['actors'] or s.get('layers'):
             actions.append('reduce')
         only_view = sum(other['source'] == s['source'] for other in shots) == 1
         if 1 < i < len(shots) and not only_view and not s.get('lead') and s['event'] not in (
@@ -215,6 +215,9 @@ def critique(inputs, session, plan, stats, trim):
         if action == 'reduce':
             for a in s['actors']:
                 a['strength'] *= .76
+            for layer in s.get('layers', []):
+                if layer['part'] != 'protect':
+                    layer['strength'] *= .70
         if action in ('head', 'tail'):
             tighten(s, trims[i][action])
         if action != 'keep':

@@ -85,27 +85,55 @@ final class Engine: @unchecked Sendable {
   }
   let kernel = CIColorKernel(
     source: """
-      kernel vec4 aqua(__sample p, __sample avg, __sample wide, float amount, float warmth, float water, float contrast, float detail, float exposure, float split, float width, vec4 light, float castBlue, float poolOfLight) {
-          if (destCoord().x < width*split) return p;
-          float g = max(avg.g,0.07);
-          float deficit = clamp(1.0-avg.r/g,0.0,1.0);
-          float chroma = (avg.b-avg.g)/max(g,0.30);
-          float smoothWater = 1.0-smoothstep(0.004,0.050,abs(avg.g-wide.g)+0.35*abs(p.g-wide.g));
+      // Some action cameras sharpen a thin bright ridge into the water
+      // side of a silhouette. A green overshoot also biases the estimate
+      // of red. Compare both sides before inferring the missing channel.
+      vec4 waterRim(vec3 pixel, vec3 a, vec3 b) {
+          vec3 high = mix(a,b,step(a.g,b.g));
+          float jump = abs(a.g-b.g);
+          float spike = pixel.g-high.g;
+          float halo = spike + 0.3*clamp(high.b-pixel.b+spike,0.0,0.10);
+          float ridge = smoothstep(0.068,0.20,jump)*smoothstep(0.006,0.046,halo);
+          float sameSide = (1.0-smoothstep(0.092,0.19,abs(spike)))
+                         * (1.0-smoothstep(0.065,0.17,abs(pixel.b-high.b)));
+          float cool = smoothstep(0.026,0.118,high.b-high.g)
+                     * (1.0-smoothstep(0.065,0.19,max(pixel.r,high.r)));
+          return vec4(high,0.76*ridge*sameSide*cool);
+      }
+      kernel vec4 aqua(__sample inputPixel, __sample avg, __sample wide,
+          __sample west, __sample east, __sample north, __sample south, float amount, float warmth, float water, float contrast, float detail, float exposure, float split, float width, vec4 light, float castBlue, float poolOfLight) {
+          if (destCoord().x < width*split) return inputPixel;
+          vec4 xRim = waterRim(inputPixel.rgb,west.rgb,east.rgb);
+          vec4 yRim = waterRim(inputPixel.rgb,north.rgb,south.rgb);
+          // Blend evidence continuously at diagonal edges and never add two gains.
+          vec3 reference = (xRim.rgb*xRim.w+yRim.rgb*yRim.w)/max(0.0001,xRim.w+yRim.w);
+          float weight = max(xRim.w,yRim.w);
+          vec4 p = vec4(mix(inputPixel.rgb,reference,weight),inputPixel.a);
+          // Restrict the colour estimate to the same side of a silhouette.
+          // A distant edge in the broad blur must not turn water into pale sand.
+          float delta = p.g-avg.g;
+          float boundary = smoothstep(0.008,0.044,abs(delta)+0.45*abs(p.b-avg.b));
+          vec3 nearRGB = mix(avg.rgb,p.rgb,boundary);
+          float g = max(nearRGB.g,0.07);
+          float deficit = clamp(1.0-nearRGB.r/g,0.0,1.0);
+          float chroma = (nearRGB.b-nearRGB.g)/max(g,0.30);
+          float fine = smoothstep(0.006,0.045,abs(delta));
+          float smoothWater = 1.0-fine*(1.0-0.85*boundary);
           float waterMask = smoothstep(0.025,0.26,chroma);
           float near = 1.0-waterMask;
           float clear = smoothstep(0.68,0.99,deficit);
           float surface = smoothstep(0.32,0.94,deficit);
           float haze = contrast * (0.55+0.45*surface);
-          float edge = clamp(p.g-wide.g,-0.12,0.12)*detail*0.75;
+          float edge = clamp(delta,-0.025,0.025)*detail*0.62;
           float toe = smoothstep(0.055,0.36,p.g);
           float relief = (p.g-0.70)*0.43*haze-0.035*haze;
           float lift = max(relief,0.0) + min(relief,0.0)*toe
               + edge*(0.18+0.82*toe) + exposure*0.24*(0.30+0.70*toe);
           float y = p.g + lift;
           float redRatio = clamp(0.995 - 1.54*chroma + warmth*0.28,0.12,1.30);
-          float r = mix(p.r + (p.g-avg.r)*min(1.0,deficit*1.5)*0.88, redRatio*p.g,clear);
+          float r = mix(p.r + (p.g-nearRGB.r)*min(1.0,deficit*1.5)*0.88, redRatio*p.g,clear);
           r = mix(p.r,r,0.25+0.75*near);
-          float b = p.b + (avg.b-avg.g)*0.46*surface - (0.052+warmth*0.13)*near*g*surface;
+          float b = p.b + (nearRGB.b-nearRGB.g)*0.46*surface - (0.052+warmth*0.13)*near*g*surface;
           float blue = water + 0.40*surface;
           b += blue*g*(1.0-near)*0.17;
           float green = p.g - g*surface*(0.046+0.11*blue*(1.0-near));
@@ -124,7 +152,7 @@ final class Engine: @unchecked Sendable {
           c = mix(c,vec3(luma),0.43*glint);
           c = max(c,p.rgb*vec3(0.20,0.30,0.28));
           // In green water, separate a broad cast from detail on plants and coral.
-          float greenCast = light.x * smoothstep(0.035,0.22,(wide.g-wide.b)/max(0.16,wide.g))
+          float greenCast = light.x * smoothstep(0.035,0.22,(nearRGB.g-nearRGB.b)/max(0.16,nearRGB.g))
                             * smoothstep(0.12,0.6,deficit);
           vec3 balanced = vec3(mix(p.r,p.g*0.72,deficit*0.66), p.g*0.90,
                                mix(p.b,p.g*0.88,0.62)) + vec3(0.55*lift);
@@ -143,7 +171,7 @@ final class Engine: @unchecked Sendable {
             float deep = smoothstep(0.22,0.43,castBlue);
             float residual = chroma - 0.60*castBlue;
             float openSea = smoothstep(-0.035,0.22,residual)
-                            *(0.42+0.58*smoothWater);
+                            *(0.80+0.20*smoothWater);
             float redScale = clamp(0.975+warmth*0.13-1.24*residual-0.51*openSea,0.16,1.12);
             float estimate = mix(p.r,p.g*redScale,smoothstep(0.20,0.88,deficit));
             float cyan = p.b-g*castBlue*(0.68-0.31*openSea);
@@ -160,7 +188,7 @@ final class Engine: @unchecked Sendable {
             float mildBlue = smoothstep(0.085,0.16,castBlue)*(1.0-smoothstep(0.23,0.40,castBlue));
             float sharedTint = mildBlue*clear*smoothstep(0.065,0.19,chroma)
                            *(1.0-smoothstep(0.27,0.51,chroma))*(1.0-preserve);
-            float k = sharedTint*(0.38+0.62*textured)*smoothstep(0.08,0.29,p.g);
+            float k = sharedTint*(0.27+0.36*textured)*smoothstep(0.08,0.29,p.g);
             vec3 mineral = vec3(p.g*(0.98+0.14*warmth),p.g,p.g*0.97)+vec3(tone*toe);
             c = mix(c,mineral,0.85*k);
             // Lift dark midtones while protecting black levels and lamps.
@@ -176,12 +204,14 @@ final class Engine: @unchecked Sendable {
             c *= 1.0 - lit*excess/max(0.01,newY);
             // Directional lighting is intentional. Do not fill in the blue
             // shadows around the light or undo the contrast of the beam.
+            float veil = smoothstep(0.075,0.19,chroma)*clear*mildBlue*(1.0-preserve);
+            c = mix(c, p.rgb, 0.14*veil);
             c = mix(c,lampGrade,poolOfLight);
           }
           // Limit fine contrast in fog. A small broad adjustment preserves detail.
-          float reliefBroad=clamp(avg.g-wide.g,-0.028,0.028);
+          float reliefBroad=clamp(avg.g-wide.g,-0.012,0.012)*fine*(1.0-boundary);
           c+=light.w*(0.50+0.50*toe)*vec3(0.66*reliefBroad);
-          return vec4(clamp(mix(p.rgb,c,amount*(1.0-0.94*preserve)),0.0,1.0),p.a);
+          return vec4(clamp(mix(inputPixel.rgb,c,amount*(1.0-0.94*preserve)),0.0,1.0),p.a);
       }
       """)
   func hideStamp(_ image: CIImage, _ mode: String?) -> CIImage {
@@ -215,12 +245,19 @@ final class Engine: @unchecked Sendable {
     if g.amount == 0 { return img }
     let scale = max(rect.width, rect.height) / 960
     let cl = img.clampedToExtent()
-    let avg = cl.applyingGaussianBlur(sigma: scale * 2.4).cropped(to: rect)
-    let wide = cl.applyingGaussianBlur(sigma: scale * 7).cropped(to: rect)
+    let avg = cl.applyingGaussianBlur(sigma: max(0.68, scale * 0.91)).cropped(to: rect)
+    let wide = cl.applyingGaussianBlur(sigma: max(1.25, scale * 3)).cropped(to: rect)
+    let radius = max(2, scale * 3.1)
+    let sides = avg.clampedToExtent()
+    func neighbor(_ x: CGFloat, _ y: CGFloat) -> CIImage {
+      sides.transformed(by: CGAffineTransform(translationX: x, y: y)).cropped(to: rect)
+    }
     return kernel!.apply(
       extent: rect,
       arguments: [
-        img, avg, wide, g.amount, g.warmth, g.water, g.contrast, g.detail, g.exposure, split,
+        img, avg, wide, neighbor(radius, 0), neighbor(-radius, 0),
+        neighbor(0, radius), neighbor(0, -radius), g.amount, g.warmth, g.water, g.contrast,
+        g.detail, g.exposure, split,
         rect.width, (g.light ?? .clear).vector, g.light?.blue ?? -1, g.light?.poolOfLight ?? 0,
       ])!
   }

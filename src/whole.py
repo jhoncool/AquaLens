@@ -6,8 +6,63 @@ import subprocess
 import sys
 import tempfile
 
-from analyze import analyze, root, stop_processing
-from reel import report
+from analyze import LocalReplyError, analyze_full as analyze, root, stop_processing
+from boards import Session, array, integer
+from colorist import colorize
+from proofs import zones_for
+from reel import areas, report
+
+
+def mapped_windows(grade, duration):
+    """Use source timestamps and short overlapping tracks. Never track across a cut."""
+    centers = grade.pop('_anchors', [])
+    cuts = grade.pop('_cuts', [])
+    hints = {}
+    for item in array(grade.pop('picks', [])):
+        if isinstance(item, dict):
+            index = integer(item.get('index'), 1, len(centers), 0)
+            if index:
+                hints.setdefault(index, areas(item))
+    windows = []
+    for i, at in enumerate(centers):
+        if i+1 not in hints:
+            continue
+        hint = hints[i+1]
+        if not (hint['box'] or hint['reef']):
+            continue
+        # Bound duration and memory even for very long recordings.
+        left = (centers[i-1]+at)/2-.32 if i else 0.
+        right = (at+centers[i+1])/2+.32 if i+1 < len(centers) else duration
+        start = max([0., at-6., left]+[t for t in cuts if t <= at])
+        end = min([duration, at+6., right]+[t for t in cuts if t > at])
+        if end-start < .10:
+            continue
+        rect = hint['box']
+        actors = [dict(name='Главный объект', box=rect, accent='neutral', palette='natural',
+                       confidence=0, strength=.75)] if rect else []
+        windows.append(dict(source=0, center=at, start=start, span=end-start, photo=False,
+                            actors=actors, confidence=75, grade=grade, **hint))
+    return windows
+
+
+def local_color(source, duration, trim, grade, look):
+    windows = mapped_windows(grade, duration)
+    if not windows or not grade.get('amount'):
+        return []
+    report('Только цвет · Проверка объектов и отдельных деталей')
+    options = dict(prompt='', stamp='keep', subjectPower=.62 if look == 'gentle' else .85,
+                   reefPower=.30 if look == 'gentle' else .40)
+    session = Session(options)
+    # A single continuous base curve keeps manual strength and timing intact.
+    # The colorist verifies only local masks for this mode.
+    session.progress = lambda message: report('Только цвет · '+message)
+    try:
+        colorize([dict(path=str(source), duration=duration)], session, dict(shots=windows), trim)
+    except (LocalReplyError, ValueError):
+        report('Только цвет · Нет подтверждённых масок, сохраняем адаптивную коррекцию')
+        return []
+    return [dict(start=w['start'], span=w['span'], zones=zones_for(w, options))
+            for w in windows if (w['box'] or w['reef']) and w['grade'].get('amount', 0.) > 0.]
 
 
 def correct(source, duration, out, trim, codec, look="automatic"):
@@ -21,6 +76,9 @@ def correct(source, duration, out, trim, codec, look="automatic"):
         grade = alternatives(grade)[1 if look == "gentle" else 3]
     grade.pop("stamp", None)
     grade.pop("zones", None)
+    tracks = local_color(source, duration, trim, grade, look)
+    if tracks:
+        grade["tracks"] = tracks
     report("Только цвет · Подготовка экспорта")
     # Экспортируем картинку в исходном размере. Если дорожка совместима с MP4,
     # переносим её без перекодирования. Для PCM из MOV предусмотрен AAC.

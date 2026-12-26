@@ -12,6 +12,8 @@ struct PreviewSelection: Identifiable {
 @MainActor private final class CutPlayer: ObservableObject {
   let player = AVPlayer()
   @Published var selectedActor = 0
+  @Published var selectedPart = 0
+  @Published var showLayers = false
   @Published var elapsed = 0.0
   @Published var mode = 2
   var resume = false
@@ -34,7 +36,8 @@ struct PreviewSelection: Identifiable {
     player.isMuted = true
     let zones = ZoneGuide(
       focus: cut.focus, accent: cut.accent, box: cut.box, reef: cut.reef, center: cut.center,
-      subjectPower: 1, reefPower: 1, actors: cut.actors)
+      subjectPower: 1, reefPower: 1, actors: cut.actors, habitat: cut.habitat,
+      layers: cut.layers)
     let job = Task.detached(priority: .userInitiated) {
       ZoneTrack(AVURLAsset(url: url), cut.start, cut.span, grade, zones)
     }
@@ -120,6 +123,102 @@ struct PreviewSelection: Identifiable {
   }
 }
 
+// Read-only view of the colors used to find details at the anchor.
+// A box is the search area. The exported mask also depends on color and motion.
+struct LayerGuide: View {
+  let cut: ReelProposal.Cut
+  let parts: [ColorPart]
+  @Binding var selected: Int
+
+  private func name(_ key: ColorPart) -> String {
+    switch key.part {
+    case "protect": return "Защита цвета"
+    case "mark": return "Рисунок"
+    case "coral": return "Цвет колонии"
+    case "metal": return "Рельеф"
+    default: return "Окраска"
+    }
+  }
+
+  private func owner(_ key: ColorPart) -> String {
+    if key.owner == 0 { return cut.habitat == "wreck" ? "Корпус" : "Риф" }
+    guard let actors = cut.actors, actors.indices.contains(key.owner - 1) else { return "" }
+    return actors[key.owner - 1].name
+  }
+
+  private var entries: some View {
+    VStack(spacing: 2) {
+      ForEach(parts.indices, id: \.self) { index in
+        let key = parts[index]
+        Button {
+          selected = index
+        } label: {
+          HStack {
+            Circle().fill(Color(.sRGB, red: key.rgb[0], green: key.rgb[1], blue: key.rgb[2]))
+              .overlay(Circle().stroke(.white.opacity(0.5), lineWidth: 1))
+              .frame(width: 15, height: 15)
+            Text(name(key)).fontWeight(.medium)
+            Spacer()
+            Text(owner(key)).foregroundStyle(.secondary).lineLimit(1)
+          }.padding(.horizontal, 9).frame(height: 30)
+            .background(
+              index == selected ? aqua.opacity(0.15) : .clear,
+              in: RoundedRectangle(cornerRadius: 6)
+            )
+            .contentShape(Rectangle())
+        }
+        .buttonStyle(.plain)
+        .accessibilityAddTraits(index == selected ? .isSelected : [])
+      }
+    }
+  }
+
+  var body: some View {
+    VStack(alignment: .leading, spacing: 10) {
+      Text("Цветовые слои").font(.headline)
+      if let image = NSImage(data: cut.thumbnail), parts.indices.contains(selected) {
+        let key = parts[selected]
+        Image(nsImage: image).resizable().frame(width: 352, height: 198)
+          .overlay {
+            ScenePreview(shot: cut).outline(
+              key.searchArea(in: cut), key.owner == 0 ? .orange : aqua)
+          }
+          .clipShape(RoundedRectangle(cornerRadius: 6))
+          .accessibilityLabel("Область поиска · \(owner(key)) · \(name(key))")
+      }
+      Text(
+        "Выбери пробу цвета. Рамка показывает область поиска на опорном кадре. "
+          + "Внутри неё слой действует только на близкие оттенки."
+      )
+      .font(.callout).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
+      if parts.count <= 7 {
+        entries
+      } else {
+        ScrollView { entries }.frame(height: 192)
+      }
+    }.frame(width: 352).padding(16)
+  }
+}
+
+extension ColorPart {
+  func searchArea(in cut: ReelProposal.Cut) -> [Double] {
+    let parent: [Double]
+    if owner == 0 {
+      parent = cut.reef
+    } else if let actors = cut.actors, owner > 0, owner <= actors.count {
+      parent = actors[owner - 1].box
+    } else {
+      return []
+    }
+    guard parent.count == 4, box.count == 4 else { return [] }
+    let track = CGRect(
+      x: parent[0], y: parent[1], width: parent[2] - parent[0],
+      height: parent[3] - parent[1])
+    let area = region(track)
+    return [area.x, area.y, area.z, area.w]
+  }
+}
+
 struct CutPreview: View {
   @ObservedObject var s: Studio
   let index: Int
@@ -179,7 +278,7 @@ struct CutPreview: View {
       })
   }
   private func refresh() {
-    let zones = mode == 2 && s.reel.zones
+    let zones = mode == 2 && s.reel.zones && cut.grade.amount > 0
     video.update(
       mode == 0 ? Grade(amount: 0) : grade, stamp: s.stamp,
       subject: zones ? s.reel.subjectPower : 0,
@@ -191,6 +290,19 @@ struct CutPreview: View {
       HStack {
         Text(cut.title).font(.title2.bold()).lineLimit(1)
         Spacer()
+        if let parts = cut.layers, !parts.isEmpty,
+          ColorPart.valid(parts, actors: actors.count, reef: cut.reef, habitat: cut.habitat)
+        {
+          Button {
+            video.showLayers.toggle()
+          } label: {
+            Label("Слои · \(parts.count)", systemImage: "square.3.layers.3d")
+          }
+          .help("Посмотреть пробы цвета и области поиска на кадре")
+          .popover(isPresented: $video.showLayers) {
+            LayerGuide(cut: cut, parts: parts, selected: $video.selectedPart)
+          }
+        }
         Picker("Цвет", selection: $video.mode) {
           Text("Исходник").tag(0)
           Text("База").tag(1)
@@ -232,7 +344,7 @@ struct CutPreview: View {
             power("Герой / стая", $s.reel.subjectPower, aqua)
           }
           if !cut.reef.isEmpty {
-            power("Кораллы", $s.reel.reefPower, .orange)
+            power(cut.habitat == "wreck" ? "Корпус" : "Кораллы", $s.reel.reefPower, .orange)
           }
           Spacer(minLength: 0)
         }.disabled(mode != 2)
@@ -267,7 +379,11 @@ struct CutPreview: View {
               .font(.callout).foregroundStyle(.secondary)
           }
         } else {
-          Text(cut.reef.isEmpty ? "Общий план" : "Выделение рифа").foregroundStyle(.secondary)
+          Text(
+            cut.reef.isEmpty
+              ? "Общий план" : cut.habitat == "wreck" ? "Детали корпуса" : "Выделение рифа"
+          )
+          .foregroundStyle(.secondary)
         }
         Spacer()
         Button("Готово") { s.preview = nil }.keyboardShortcut(.cancelAction).controlSize(.large)

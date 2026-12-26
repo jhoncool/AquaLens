@@ -76,6 +76,7 @@ extension ReelProposal.Cut {
       ["single", "school", "reef", "water"].contains(focus),
       ["warm", "cool", "neutral"].contains(accent ?? "neutral"), title.count <= 100,
       grade.light?.valid != false, (actors?.count ?? 0) <= 3,
+      ColorPart.valid(layers, actors: actors?.count ?? 0, reef: reef, habitat: habitat),
       [event, subject, look].compactMap({ $0 }).allSatisfy({ $0.count <= 100 }),
       (0...100).contains(confidence ?? 0), (conditions?.count ?? 0) <= 4,
       conditions?.allSatisfy({ $0.count <= 64 }) != false,

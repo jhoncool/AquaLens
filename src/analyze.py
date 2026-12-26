@@ -31,8 +31,12 @@ def sample_count(duration, options):
     return max(6, min(24, 3*math.ceil(duration / max(3, step*1.5))))
 
 
-def analyze(file, duration, options=None):
-    n = sample_count(duration, options)
+def analyze_full(file, duration):
+    return analyze(file, duration, full=True)
+
+
+def analyze(file, duration, options=None, full=False):
+    n = min(8, max(1, math.ceil(duration/8))) if full else sample_count(duration, options)
     points, picks = survey(root/'video/bin/ffmpeg', file, duration, n,
                            not options or options.get('calm', True))
     n = len(picks)
@@ -49,6 +53,9 @@ def analyze(file, duration, options=None):
 Total reel budget across sources {options['seconds']} s. Mode — {mode}. Target shot {options['clip']} s. Hold stills for {options['hold']} s.
 Pick up to {min(n,12)} distinct moments. Mark an opener and a closing shot if suitable. Include subject and reef coordinates.
 Author's creative brief as a JSON string — """ + json.dumps(options['prompt'], ensure_ascii=False)
+    elif full:
+        prompt += (f' Color correction only. Map {n} views in reading order, 3 per row. '
+                   'Include picks with one area proposal per view as specified in the mapping section.')
     else:
         prompt += ' Color correction only. Return color settings and reason in Russian. Omit picks.'
     skill = (here/'underwater-grade/SKILL.md').read_text()
@@ -57,6 +64,9 @@ Author's creative brief as a JSON string — """ + json.dumps(options['prompt'],
         answer['_points'] = points
         answer['_times'] = [pt.at for pt, _ in picks]
         return answer
+    if full:
+        answer['_anchors'] = [pt.at for pt, _ in picks]
+        answer['_cuts'] = [pt.at for pt in points if pt.cut]
     return grade_for_interval(points, 0., duration, answer)
 
 

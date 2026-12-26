@@ -47,6 +47,33 @@ def check(bundle):
             assert before and max(abs(a-b) for a, b in zip(before, after)) < .002, name
             print(f"{name} · {look} · {len(before)} frames · {size} · OK")
 
+        # Two independently mapped areas on one static recording. Change only
+        # the spatial hints and verify real pixels before and after the overlap.
+        import numpy as np
+        generate("-f", "lavfi", "-i", "color=c=0xc99467:s=480x270:r=30,drawgrid=w=41:h=29:c=0x4a2617:t=2",
+                 "-t", "3", "-an", "-c:v", "libx264", "mapped.mp4")
+        source, result = folder/"mapped.mp4", folder/"mapped-result.mp4"
+        halves = [[2, 2, 48, 98], [52, 2, 98, 98]]
+        picks = [dict(index=i, focus="reef", reef=rect) for i, rect in enumerate(halves, 1)]
+        answer = dict(grade, _anchors=[.7, 2.3], _cuts=[], picks=picks)
+        def decide(role, prompt, sheets, parse, timeout):
+            return parse(dict(looks=[
+                dict(id=i, choice='C', actors=[], habitat="reef", habitatBox=rect, layers=[])
+                for i, rect in enumerate(halves, 1)]))
+        with patch("whole.analyze", return_value=answer), patch("boards.ask", side_effect=decide):
+            whole.correct(source, 3., result, trim, "h264")
+        assert inspect(ffmpeg, source) == inspect(ffmpeg, result)
+        data = subprocess.check_output([ffmpeg, "-nostdin", "-v", "error", "-i", result,
+                                        "-an", "-pix_fmt", "rgb24", "-f", "rawvideo", "-"])
+        movie = np.frombuffer(data, dtype="uint8").reshape(90, 270, 480, 3)
+        def chroma(start):
+            crop = movie[:, 44:225, start:start+110].astype(float)
+            return (crop[..., 0]-crop[..., 2]).mean(axis=(1, 2))
+        difference = chroma(56)-chroma(302)
+        assert difference[21] > 1 and difference[69] < -1, difference[[21, 69]]
+        assert max(abs(np.diff(difference[35:56]))) < 4, difference[35:56]
+        print("mapped.mp4 · two timed masks · 90 frames · OK")
+
 
 if __name__ == "__main__":
     check(Path(sys.argv[1]).resolve(strict=True))

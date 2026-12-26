@@ -76,6 +76,17 @@ import Foundation
       name: "Сосед", box: [0.61, 0.3, 0.8, 0.65], palette: "silver",
       accent: "neutral", confidence: 90, strength: 0.9)
     cut.actors = [primary, secondary]
+    cut.habitat = "none"
+    cut.layers = [
+      ColorPart(
+        owner: 2, part: "mark", palette: "blue", rgb: [0.1, 0.5, 0.75],
+        box: [0.05, 0.15, 0.7, 0.85], strength: 0.6)
+    ]
+    let bounds = cut.layers![0].searchArea(in: cut)
+    precondition(bounds.count == 4)
+    for (a, b) in zip(bounds, [0.6195, 0.3525, 0.743, 0.5975]) {
+      precondition(abs(a - b) < 1e-6)
+    }
     cut.confidence = 84
     cut.event = "Взаимодействие"
     var plan = ReelProposal(summary: "На рифе", ending: "fade", sound: false, shots: [cut])
@@ -103,6 +114,7 @@ import Foundation
     precondition(copy.version == 2 && copy.options == options)
     precondition(copy.proposal.review?.agent == .astra && copy.proposal.hero == primary.name)
     precondition(copy.proposal.shots[0].actors == [primary, secondary])
+    precondition(copy.proposal.shots[0].layers == cut.layers)
     precondition(copy.match(files.reversed()) == files)
     precondition(copy.match([files[0]]) == nil)
     precondition(copy.proposal.shots[0].grade == grade)
@@ -132,10 +144,16 @@ import Foundation
     var badGrade = shots[0]["grade"] as! [String: Any]
     badGrade["light"] = ["green": 1.6, "dim": 0.2, "spot": 0.0, "haze": 0.1]
     let actors = shots[0]["actors"] as! [[String: Any]]
+    let key = (shots[0]["layers"] as! [[String: Any]])[0]
     for (key, value) in [
       ("frames", Int.max as Any), ("span", 600), ("source", -1), ("start", 6),
       ("box", [0, 0, 2, 2]), ("thumbnail", "AA=="), ("actors", actors + actors),
       ("grade", badGrade), ("confidence", 101),
+      ("habitat", "invalid"), ("layers", [key, key, key, key]),
+      ("layers", [key.merging(["owner": 3]) { _, new in new }]),
+      ("layers", [key.merging(["rgb": [1, 0, 2]]) { _, new in new }]),
+      ("layers", [key.merging(["box": [0.7, 0.2, 0.3, 0.8]]) { _, new in new }]),
+      ("layers", [key.merging(["part": "metal"]) { _, new in new }]),
       ("actors", [actors[0].merging(["palette": "pink"]) { _, new in new }]),
     ] {
       var broken = shots

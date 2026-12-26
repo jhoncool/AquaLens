@@ -33,6 +33,21 @@ def trip(n=58):
 
 
 class LargeTripTests(unittest.TestCase):
+    def test_quiet_closeups_grow_with_trip_after_strong_scenes(self):
+        stats, samples, events = trip(50)
+        for k in range(12, 51):
+            events[k].update(subject='Деталь крупным планом', confidence=0, score=63,
+                             focus='reef', box=[], _detail=.81 + .003*k)
+        wanted = priorities(samples, events, stats, OPTIONS)
+        self.assertEqual(set(wanted[:11]),set(range(1,12)))
+        self.assertEqual(wanted[11:], [50,49,48,47])
+        brief = dict(OPTIONS,prompt='Только стая')
+        self.assertEqual(priorities(samples,events,stats,brief),[])
+        self.assertFalse(priorities({k:samples[k] for k in range(12,51)},events,stats,OPTIONS))
+        for k in range(3,12):
+            events[k].update(confidence=0, score=22)
+        self.assertEqual(priorities(samples,events,stats,dict(OPTIONS,seconds=22)),[1,2,50])
+
     def test_auto_grows_for_strong_encounters_including_last_file(self):
         stats, samples, events = trip()
         wanted = priorities(samples, events, stats, OPTIONS)

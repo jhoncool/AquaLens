@@ -81,24 +81,26 @@ def priorities(samples, events, stats, options):
     """Лучший уверенный план из каждого источника до заполнения повторами."""
     if options.get('prompt', '').strip() or len(stats) < 2:
         return []
-    ranked, details = [], []
+    ranked = []
     for key, (src, at, _) in samples.items():
         score = encounter_score(events[key], stats[src]['_points'], at)
         if score:
-            ranked.append((score, key))
+            ranked.append((False, score, key))
         elif events[key].get('_detail', 0.) >= .8:
-            details.append((events[key]['_detail'], key))
-    # Один выразительный общий план даже при неясном объекте. Не сообщаем
-    # о животном без подтверждения и не подменяем уверенность модели.
-    if ranked and details:
-        ranked.append(max(details))
+            ranked.append((True, events[key]['_detail'], key))
+    # Несколько независимых крупных планов для большой поездки. Порядок
+    # сохраняет приоритет уверенных встреч, а вид животного остаётся неизвестным.
+    quiet_limit = min(4, 1+(len(stats)-1)//15, max(1, int(options['seconds'])//30))
+    quiet = 0
     # Достоверный повтор учитываем только при наличии исходного наблюдения.
     selected, seen, previews = [], set(), []
     repeats = set()
     cap = min(max(8, math.ceil(.7*len(stats))), int(options['seconds'])//4, MAX_SCENES)
     if cap < 2:
         return []
-    for _, key in sorted(ranked, key=lambda pair: (-pair[0], pair[1])):
+    for unconfirmed, _, key in sorted(ranked, key=lambda row: (row[0], -row[1], row[2])):
+        if unconfirmed and (quiet >= quiet_limit or not selected):
+            continue
         src = samples[key][0]
         if src in seen:
             continue
@@ -109,6 +111,8 @@ def priorities(samples, events, stats, options):
         if any(similar(preview, old) for old in previews):
             continue
         selected.append(key)
+        if unconfirmed:
+            quiet += 1
         repeats.update(family)
         seen.add(src)
         previews.append(preview)

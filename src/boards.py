@@ -73,6 +73,8 @@ class Session:
     def consult(self, data, sheets, validate):
         name = 'detail' if self.current == 1 and data.get('detailReview') else PROMPTS[self.current-1]
         text = (Path(__file__).parent/'underwater-grade'/f'{name}.md').read_text()
+        if name == 'colorist':
+            text += '\n' + (Path(__file__).parent/'underwater-grade'/'palette.md').read_text()
         prompt = compact(dict(data, authorBrief=self.options['prompt'][:1000]))
         pictures = list(sheets)
         self.calls += 1
@@ -85,11 +87,15 @@ class Session:
             return ask(text + "\nReturn only valid JSON matching the requested schema and IDs.",
                        prompt, pictures, validate, timeout=480)
 
-    def review(self, data, sheets, validate, first, last, total):
+    def review(self, data, sheets, validate, first, last, total, *, subdivide=None, coverage=None):
         """В длинном автоматическом фильме сбой одной группы не отменяет остальные."""
         try:
             result = self.consult(data, sheets, validate)
-        except (LocalReplyError, ValueError):
+        except (LocalReplyError, ValueError) as error:
+            if subdivide is not None and isinstance(error, LocalReplyError):
+                # Smaller requests keep their original shot IDs and account for coverage.
+                self.progress('Повторное сравнение небольшими группами')
+                return subdivide()
             # Не пропускаем целую роль, явное задание, отмену или тайм-аут.
             if (last == total and not self.reviewed) or self.options['prompt'].strip():
                 raise
@@ -97,7 +103,8 @@ class Session:
                 f'{NAMES[self.current-1]} · сцены {first}–{last}. '
                 'Нет пригодного ответа. Сохранены базовые решения для этой группы.')
             return None
-        self.reviewed += last-first+1
+        # A color decision is required per shot. Editors can return an empty list of changes.
+        self.reviewed += coverage(result) if coverage else last-first+1
         return result
 
     def finish(self, detail):

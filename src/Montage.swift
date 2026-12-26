@@ -31,6 +31,8 @@ struct ReelProposal: Codable {
     let photo: Bool
     let grade: Grade
     var actors: [Actor]? = nil
+    var habitat: String? = nil
+    var layers: [ColorPart]? = nil
     var event, subject, look: String?
     var confidence: Int?
     var lead: Bool?
@@ -231,9 +233,11 @@ struct MontageSheet: View {
       }.frame(height: 174)
       Divider()
       Toggle("Коррекция по зонам", isOn: $s.reel.zones).font(.headline)
-        .help("Усилить героя и риф отдельно от воды. Нажми на сцену, чтобы увидеть результат.")
+        .help(
+          "Обработать героя, риф и детали корпуса отдельно от воды. Нажми на сцену, чтобы увидеть результат."
+        )
       power("Герой / стая", $s.reel.subjectPower, aqua)
-      power("Кораллы", $s.reel.reefPower, .orange)
+      power("Риф и корпус", $s.reel.reefPower, .orange)
       ending
       HStack(spacing: 18) {
         Toggle("Цвет", isOn: $s.reel.grade).help("Базовая коррекция плана")

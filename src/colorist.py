@@ -6,6 +6,7 @@ from boards import array, choice, grid, integer, rowsheets
 from director import caption
 from proofs import job, render_proofs, sample_times
 from reel import box
+from materials import apply_keys, pinmap, proposals
 
 LOOKS = {'A': 'Исходный', 'B': 'Мягкий', 'C': 'Сбалансированный', 'D': 'Насыщенный'}
 PALETTES = ('natural', 'silver', 'amber', 'olive', 'red', 'blue', 'teal', 'violet')
@@ -117,9 +118,24 @@ def refine(actor, note, original, balanced, group):
     return actor
 
 
-def choose(shot, decision, anchors):
+def choose(shot, decision, anchors, patches=()):
     actors = []
     seen = set()
+    # A close-up that survived on image quality alone gets an independent
+    # inspection on the corrected frame. The optional ID has no invented box.
+    inspect = shot.pop('_inspect', False)
+    if inspect and not shot['actors']:
+        for note in array(decision.get('actors')):
+            if not isinstance(note, dict) or integer(note.get('index'), 1, 1, 0) != 1:
+                continue
+            rect = box(note.get('box'))
+            confidence = integer(note.get('confidence'), 82, 100, 0)
+            if (note.get('visible') is True and rect and confidence
+                    and .004 < (rect[2]-rect[0])*(rect[3]-rect[1]) < .78):
+                name = caption(note.get('name'), 'Крупный план', 42)
+                shot.update(actors=[dict(name=name, box=rect)], focus='single',
+                            title=name, subject=name, confidence=confidence)
+            break
     for note in array(decision.get('actors')):
         if not isinstance(note, dict):
             continue
@@ -139,12 +155,13 @@ def choose(shot, decision, anchors):
     # При неполном ответе сохраняем один первичный ориентир со слабым эффектом.
     if shot['actors'] and not seen and shot.get('confidence', 0) >= 70:
         actors.append((1, dict(shot['actors'][0], strength=.45)))
-    distinct = []
-    for _, actor in sorted(actors):
+    distinct, indices = [], []
+    for index, actor in sorted(actors):
         conflict = next((j for j, other in enumerate(distinct)
                          if overlaps(other['box'], actor['box']) > .60), None)
         if conflict is None:
             distinct.append(actor)
+            indices.append(index)
         else:
             # При вложенных рамках отдаём предпочтение более локальной метке
             # с цветом, отличимым от окружения. Не перекрашиваем один силуэт дважды.
@@ -160,11 +177,23 @@ def choose(shot, decision, anchors):
             old = distinct[conflict]
             if separation(actor) > separation(old):
                 distinct[conflict] = actor
+                indices[conflict] = index
+    # The independent pass did not support a specific label. A generic
+    # description avoids publishing a confident species guess in the plan.
+    if shot['focus'] == 'single' and seen and shot.get('title') == shot.get('subject'):
+        verified = any(isinstance(a, dict) and a.get('visible') is True
+                       and integer(a.get('index'), 1, 3, 0) in indices
+                       and integer(a.get('confidence'), 70, 100, 0)
+                       for a in array(decision.get('actors')))
+        if not verified:
+            title = 'Силуэт в воде' if distinct else 'Подводная сцена'
+            shot.update(title=title, subject=title)
+            for actor in distinct:
+                actor['name'] = title
     shot['actors'] = distinct
     shot['box'] = distinct[0]['box'] if distinct else []
     shot['accent'] = distinct[0]['accent'] if distinct else 'neutral'
-    if not distinct and shot['focus'] in ('single', 'school'):
-        shot['focus'] = 'reef' if shot['reef'] else 'water'
+    apply_keys(shot, decision, patches, {i:n for n, i in enumerate(indices, 1)})
     light = shot['grade'].get('light', {})
     label = choice(decision.get('choice'), LOOKS, 'C')
     # Не добавляем контраст, если освещение неоднородно или пропадают полутона.
@@ -193,12 +222,30 @@ def decisions(reply, ids):
     return found or None
 
 
+def review_colors(session, data, rows, maps, total):
+    """One split on a failed large local request. Reuse the exact same frame proofs."""
+    ids = [item['id'] for item in data]
+    labels = [row for key in ids for row in rows[key]]
+    boards = list(rowsheets(labels, width=208, height=117, page=6))
+    boards.extend(rowsheets([maps[key] for key in ids], width=480, height=270, page=3))
+
+    def split():
+        mid = len(data)//2
+        first = review_colors(session, data[:mid], rows, maps, total)
+        last = review_colors(session, data[mid:], rows, maps, total)
+        return (first or {}) | (last or {})
+
+    return session.review(dict(shots=data), boards, lambda d: decisions(d, ids),
+                          ids[0], ids[-1], total, subdivide=split if len(ids) > 4 else None,
+                          coverage=len)
+
+
 def colorize(inputs, session, plan, trim):
     session.begin(3)
     shots = plan['shots']
     for start in range(0, len(shots), 8):
         batch = shots[start:start+8]
-        jobs, labels, anchors, detail = [], [], {}, []
+        jobs, labels, anchors, detail, patches = [], {}, {}, {}, {}
         for shot in batch:
             ticks = sample_times(shot, [.16, .84])
             if not shot['photo']:
@@ -209,30 +256,31 @@ def colorize(inputs, session, plan, trim):
             data = []
             for i, shot in enumerate(batch):
                 key = start+i+1
+                labels[key] = []
                 for j, t in enumerate(jobs[i]['times']):
                     images = [frame(i, j, k) for k in range(4)]
-                    labels.append((f'Shot {key}   {t:.2f} s      A original   /   B gentle   /   C balanced   /   D vivid',
+                    labels[key].append((f'Shot {key}   {t:.2f} s      A original   /   B gentle   /   C balanced   /   D vivid',
                                    images))
                     if j == len(jobs[i]['times'])//2:
                         anchors[key] = images
-                        if shot['actors']:
-                            detail.append((f'Shot {key}    Anchor grid, percent', [grid(images[2])]))
+                        patches[key] = proposals(images[0], images[2], shot['actors'])
+                        detail[key] = (f'Shot {key}    Anchor grid (%)    /    Sample pins',
+                                       [grid(images[2]), pinmap(images[2], patches[key])])
                 # Независимая проверка. Ошибочная подпись режиссёра может сместить
                 # выбор в сторону фонового пятна того же цвета.
                 data.append(dict(id=key, focus=shot['focus'], light=shot['grade'].get('light', {}),
+                                 pins=[p.hint(n) for n, p in enumerate(patches[key], 1)],
                                  actors=[dict(index=n+1,
                                               box=[round(x*100) for x in a['box']])
-                                         for n, a in enumerate(shot['actors'])]))
-        boards = list(rowsheets(labels, width=208, height=117, page=6))
-        boards.extend(rowsheets(detail, width=480, height=270, page=3))
-        result = session.review(dict(shots=data), boards, lambda d: decisions(d, anchors),
-                                start+1, start+len(batch), len(shots))
+                                         for n, a in enumerate(shot['actors'])]
+                                 or ([dict(index=1, box=[])] if shot.get('_inspect') else [])))
+        result = review_colors(session, data, labels, detail, len(shots))
         for k, images in anchors.items():
             if result is not None and k not in result:
                 session.warnings.append(f'Для сцены {k} оставлен базовый цвет.')
             current = shots[k-1]
             before = len(current['actors'])
-            choose(current, (result or {}).get(k, {}), images)
+            choose(current, (result or {}).get(k, {}), images, patches[k])
             if result is not None and k in result and before and not current['actors']:
                 session.warnings.append(f'Сцена {k} · объект не подтверждён. Оставлена обработка среды.')
     for shot in shots:
@@ -244,4 +292,6 @@ def colorize(inputs, session, plan, trim):
     count = sum(len(s['actors']) for s in shots)
     coverage = ('для каждой сцены' if session.reviewed == len(shots)
                 else f'для {session.reviewed} из {len(shots)} сцен')
-    session.finish(f'Сравнено четыре варианта цвета {coverage}. Областей героев и стай {count}.')
+    parts = sum(len(s.get('layers', [])) for s in shots)
+    session.finish(f'Сравнено четыре варианта цвета {coverage}. Областей героев и стай {count}. '
+                   f'Отдельных деталей {parts}.')
