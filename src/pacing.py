@@ -81,6 +81,32 @@ def motion_run(points, at):
     return a, b
 
 
+def school_run(key, events, samples, points):
+    """Сохраняем переход от общего вида стаи к подтверждённой детали."""
+    current = events[key]
+    if current.get('focus') != 'school' or current['event'] != 'school':
+        return None
+    src, at, _ = samples[key]
+    pattern = current.get('_pattern')
+    for k,(other,t,_) in samples.items():
+        event = events[k]
+        if (other != src or not .5 < abs(at-t) <= 4.5 or event['event'] != 'school'
+                or event.get('focus') != 'school' or min(current['confidence'],event['confidence']) < 68
+                or not (current.get('_supported') or event.get('_supported'))):
+            continue
+        kind = pattern or event.get('_pattern')
+        if not kind or event.get('_pattern',kind) != kind:
+            continue
+        a,b = sorted((at,t))
+        span = [p for p in points if a <= p.at <= b]
+        if len(span) < 4 or any(p.cut for p in span):
+            continue
+        seen = sum(1 for p in span if p.detail and p.detail.kind == kind and p.detail.strength > .22)
+        if seen >= .75*len(span) and sum(risk(p) > .95 for p in span) < .35*len(span):
+            return a,b
+    return None
+
+
 def action_run(key, events, samples, points):
     """Середина проплыва может быть размечена как спокойное наблюдение."""
     src, at, _ = samples[key]
@@ -112,6 +138,19 @@ def quiet_view(points, at):
 
 def pace(rows, events, lead, samples, stats):
     result, runs = [], {}
+    # A wide view and a close detail can be anchors of the same continuous
+    # school. Reserving two full clips would include the empty pan afterwards.
+    windows, chosen = {}, {}
+    for row in rows:
+        key = row['id']
+        src = samples[key][0]
+        interval = school_run(key,events,samples,stats[src]['_points'])
+        if interval:
+            windows[key] = (src,interval)
+            if key == lead or (src,interval) not in chosen:
+                chosen[src,interval] = key
+    rows = [row for row in rows if row['id'] not in windows
+            or chosen[windows[row['id']]] == row['id']]
     for i, row in enumerate(rows):
         key = row['id']
         event = events[key]
@@ -126,8 +165,11 @@ def pace(rows, events, lead, samples, stats):
         if phase is None and event['event'] == 'appearance':
             anchor = .30
         src, at, _ = samples[key]
-        run = action_run(key, events, samples, stats[src]['_points'])
+        points = stats[src]['_points']
+        run = windows[key][1] if key in windows else action_run(key, events, samples, points)
         if run:
+            if key in windows:
+                length = min(length,run[1]-run[0]+2.25)
             runs[key] = run
             # Не обрываем видимый проход на номинальной длительности.
             # Границы исходника, соседние события и бюджет проверяются далее.

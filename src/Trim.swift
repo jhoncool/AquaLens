@@ -1,6 +1,38 @@
 import AVFoundation
 import AppKit
+import CoreImage
 
+// Both layers use the same path. Core Image's y axis points up.
+private struct CameraPath: Decodable, Sendable {
+  let zoom: Double
+  let offsets: [[Double]]
+
+  var valid: Bool {
+    (1...1.045).contains(zoom) && (2...450).contains(offsets.count)
+      && offsets.allSatisfy { $0.count == 3 && $0.allSatisfy { abs($0) <= 0.03 } }
+  }
+
+  func apply(_ frame: CIImage, seconds: Double) -> CIImage {
+    let rect = frame.extent
+    guard seconds.isFinite else { return frame }
+    let pos = min(Double(offsets.count - 1), max(0, seconds * 30))
+    let i = Int(pos)
+    let current = offsets[i], next = offsets[min(i + 1, offsets.count - 1)]
+    func offset(_ k: Int) -> Double {
+      current[k] + (next[k] - current[k]) * (pos - Double(i))
+    }
+    let dx = rect.width * offset(0), dy = -rect.height * offset(1)
+    let angle = -offset(2)
+    let transform = CGAffineTransform(translationX: rect.midX + dx, y: rect.midY + dy)
+      .rotated(by: angle).scaledBy(x: zoom, y: zoom)
+      .translatedBy(x: -rect.midX, y: -rect.midY)
+    return frame.clampedToExtent().transformed(by: transform).cropped(to: rect)
+  }
+}
+
+private struct CameraOptions: Decodable {
+  let cameraPath: CameraPath?
+}
 
 // Optional corrections around verified anchors in the full-length path.
 // AVFoundation can request frames out of order, so the result depends only on time.
@@ -89,6 +121,8 @@ private final class FullColor: @unchecked Sendable {
     options.stamp = nil
     let grade = options
     let data = try JSONDecoder().decode(CutInfo.self, from: Data(args[5].utf8))
+    let camera = try JSONDecoder().decode(CameraOptions.self, from: Data(args[5].utf8)).cameraPath
+    guard camera?.valid != false else { exit(2) }
     let start = Double(args[3])!
     let span = Double(args[4])!
     guard Engine.shared.kernel != nil,
@@ -104,7 +138,8 @@ private final class FullColor: @unchecked Sendable {
     session.videoComposition = Engine.shared.composition(
       asset,
       local: { image, time in
-        Engine.shared.hideStamp(layer?.apply(image, time) ?? image, stamp)
+        let frame = Engine.shared.hideStamp(layer?.apply(image, time) ?? image, stamp)
+        return camera?.apply(frame, seconds: time - start) ?? frame
       }
     ) { (grade, 0) }
     let done = DispatchSemaphore(value: 0)

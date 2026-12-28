@@ -27,6 +27,7 @@ struct ReelOptions: Codable, Equatable {
     if !adaptive { value.curve = nil }
     value.reefLook = result && grade && zones && cut.habitat != "wreck" ? reefLook : nil
     value.reefPower = value.reefLook == nil ? nil : reefPower
+    value.faunaPower = value.reefLook == nil ? nil : subjectPower
     return value
   }
 }
@@ -395,6 +396,7 @@ extension Studio {
   }
 
   func montageSettings() {
+    cancelPendingImport()
     guard !editingReel, !analyzing else { return }
     editingReel = true
     if proposal != nil { _ = checkPlan() }
@@ -445,14 +447,15 @@ extension Studio {
 
   func startMontage() {
     guard !analyzing else { return }
+    cancelPendingImport()
     if !editingReel && reelFiles.isEmpty {
-      openFiles(pickSources("Выбери исходники для одного короткого фильма."))
+      appendSources(pickSources("Выбери исходники для одного короткого фильма."))
     }
     guard !reelFiles.isEmpty, validRequest(), let destination = chooseDestination() else { return }
     startMontage(to: destination)
   }
 
-  func startMontage(to destination: URL) {
+  func startMontage(to destination: URL, automatic: Bool = false) {
     guard !analyzing, !reelFiles.isEmpty, validRequest() else { return }
     guard !reelFiles.contains(where: { sameFile($0, destination) }) else {
       presentError("Выбери другое имя, чтобы сохранить оригинал.")
@@ -460,7 +463,7 @@ extension Studio {
     }
     outputs = []
     expectedOutputs = 1
-    runMontage(preparing: proposal == nil, destination: destination)
+    runMontage(preparing: proposal == nil, destination: destination, automatic: automatic)
   }
 
   private func validRequest() -> Bool {
@@ -479,7 +482,9 @@ extension Studio {
 
   // Без адреса назначения завершаем работу на плане для предварительного просмотра.
   // Если адрес выбран заранее, передаём результат пяти этапов сразу в экспорт.
-  private func runMontage(preparing: Bool, quick: Bool = false, destination: URL? = nil) {
+  private func runMontage(
+    preparing: Bool, quick: Bool = false, destination: URL? = nil, automatic: Bool = false
+  ) {
     guard !analyzing, !reelFiles.isEmpty, validRequest() else { return }
     let files = reelFiles
     let versions = files.map(SourceVersion.init)
@@ -516,7 +521,7 @@ extension Studio {
     } else {
       return
     }
-    let job = agentProcess(preparing ? agent : .qwen)
+    let job = agentProcess(preparing && !automatic ? agent : .qwen)
     let pipe = progressPipe(for: job)
     activity = preparing ? "Агент составляет план" : "Собираем фильм"
     stage =
@@ -554,13 +559,40 @@ extension Studio {
           self.sourceVersions = versions
           self.proposal = answer
           if let destination {
-            self.runMontage(preparing: false, destination: destination)
+            if automatic {
+              // The editable cut can be reused even if the finishing app
+              // goes away. An optional sidecar must never block the movie.
+              let path = destination.deletingLastPathComponent().appendingPathComponent(
+                "AquaLens-Plan.json")
+              do {
+                let file = try self.planDocument(answer)
+                try JSONEncoder().encode(file).write(to: path, options: .withoutOverwriting)
+              } catch {
+                AutoEdition.log("Не удалось сохранить копию плана · " + error.localizedDescription)
+              }
+            }
+            self.runMontage(preparing: false, destination: destination, automatic: automatic)
           }
         } else if let destination {
           do {
             try commitMovie(tmp, destination)
             self.outputs = [destination]
-            NSWorkspace.shared.open(destination)
+            if automatic {
+              let result = destination.deletingLastPathComponent().appendingPathComponent("result.json")
+              if let data = try? Data(contentsOf: result),
+                let summary = try? JSONSerialization.jsonObject(with: data) as? [String: Any]
+              {
+                self.finishEngine = summary["engine"] as? String ?? ""
+                if summary["report"] as? Bool == true {
+                  self.colorReport = result.deletingLastPathComponent().appendingPathComponent(
+                    "AquaLens-Color.html")
+                }
+              }
+              AutoEdition.log("Фильм · " + destination.path)
+              if AutoEdition.batch { DispatchQueue.main.async { exit(0) } }
+            } else {
+              NSWorkspace.shared.open(destination)
+            }
           } catch { self.presentError(error.localizedDescription) }
         }
       }
@@ -587,7 +619,8 @@ extension Studio {
           ? ["-B", director, "prepare", tmp.path]
           : ["-B", scripts.appendingPathComponent("pipeline.py").path, tmp.path, trim]
       } else {
-        job.arguments = ["-B", director, "export", tmp.path, trim]
+        let mode = automatic ? (launchResolve ? "auto" : "auto-quiet") : "export"
+        job.arguments = ["-B", director, mode, tmp.path, trim]
       }
       try job.run()
       agentTask = job

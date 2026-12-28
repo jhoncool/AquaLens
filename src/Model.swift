@@ -2,6 +2,38 @@ import AVFoundation
 import SwiftUI
 import UniformTypeIdentifiers
 
+// Only the separately named local build has the import trigger. A saved
+// document, model reply or URL cannot enable unattended processing.
+enum AutoEdition {
+  static let enabled = Bundle.main.object(forInfoDictionaryKey: "AquaLensAutopilot") as? Bool == true
+  static let batch = enabled && CommandLine.arguments.dropFirst().first == "--batch"
+
+  static func destination() throws -> URL {
+    let manager = FileManager.default
+    let parent: URL
+    if batch, let value = ProcessInfo.processInfo.environment["AQUALENS_OUTPUT_DIR"],
+      value.hasPrefix("/")
+    {
+      parent = URL(fileURLWithPath: value, isDirectory: true)
+    } else {
+      parent = manager.homeDirectoryForCurrentUser.appendingPathComponent("Movies/AquaLens")
+    }
+    try manager.createDirectory(at: parent, withIntermediateDirectories: true)
+    let day = DateFormatter()
+    day.locale = Locale(identifier: "en_US_POSIX")
+    day.dateFormat = "yyyy-MM-dd HH.mm.ss"
+    let id = day.string(from: Date()) + " " + UUID().uuidString.prefix(6)
+    let dir = parent.appendingPathComponent(id, isDirectory: true)
+    try manager.createDirectory(
+      at: dir, withIntermediateDirectories: false, attributes: [.posixPermissions: 0o700])
+    return dir.appendingPathComponent("AquaLens.mp4")
+  }
+
+  static func log(_ value: String) {
+    if batch { FileHandle.standardOutput.write(Data((value + "\n").utf8)) }
+  }
+}
+
 enum AnalysisAgent: String, Codable {
   case qwen
   case astra = "gpt-6.3-astra"
@@ -16,7 +48,9 @@ enum AnalysisAgent: String, Codable {
 
 // Выбор относится только к текущему запуску. Документы не меняют маршрут анализа.
 func agentProcess(_ agent: AnalysisAgent) -> Process {
+  let original = AutoEdition.enabled ? UserDefaults(suiteName: "local.aqualens.editor") : nil
   let custom = UserDefaults.standard.string(forKey: "AgentDirectory")
+    ?? original?.string(forKey: "AgentDirectory")
   let root: URL
   if let custom, custom.hasPrefix("/") {
     root = URL(fileURLWithPath: custom, isDirectory: true)
@@ -53,6 +87,26 @@ enum ColorLook: String, CaseIterable {
 }
 
 @MainActor final class Studio: ObservableObject {
+  @Published var autoImport = AutoEdition.enabled && (AutoEdition.batch
+    || (UserDefaults.standard.object(forKey: "autoImport") as? Bool ?? true)) {
+    didSet {
+      if !autoImport { cancelPendingImport() }
+      if AutoEdition.enabled && !AutoEdition.batch {
+        UserDefaults.standard.set(autoImport, forKey: "autoImport")
+      }
+    }
+  }
+  @Published var launchResolve = AutoEdition.enabled && !CommandLine.arguments.contains("--quiet")
+    && (UserDefaults.standard.object(forKey: "launchResolve") as? Bool ?? true) {
+    didSet {
+      if AutoEdition.enabled && !AutoEdition.batch {
+        UserDefaults.standard.set(launchResolve, forKey: "launchResolve")
+      }
+    }
+  }
+  @Published var finishEngine = ""
+  @Published var colorReport: URL?
+  private var pendingImport: DispatchWorkItem?
   @Published var colorLook: ColorLook = .reefVivid
   @Published var agent: AnalysisAgent = .qwen
   func chooseAgent(_ next: AnalysisAgent) {
@@ -77,7 +131,7 @@ enum ColorLook: String, CaseIterable {
     }
   }
   @Published var hevc = (UserDefaults.standard.object(forKey: "hevc") as? Bool) ?? true {
-    didSet { UserDefaults.standard.set(hevc, forKey: "hevc") }
+    didSet { if !AutoEdition.batch { UserDefaults.standard.set(hevc, forKey: "hevc") } }
   }
   var savedReel: ReelOptions?
   var sourceVersions: [SourceVersion] = []
@@ -95,8 +149,7 @@ enum ColorLook: String, CaseIterable {
     guard let n = Int(lengthText), (5...180).contains(n) else { return nil }
     return n
   }
-  // Импорт только меняет список. Ни количество файлов, ни перетаскивание
-  // не определяют режим и не дают согласия на запуск агента.
+  // In the ordinary edition, importing files only changes the list.
   @Published var reelFiles: [URL] = [] {
     didSet {
       if oldValue != reelFiles {
@@ -107,7 +160,7 @@ enum ColorLook: String, CaseIterable {
   }
   @Published var editingReel = false
   @Published var reelError = ""
-  @Published var stage = ""
+  @Published var stage = "" { didSet { AutoEdition.log(stage) } }
   @Published var stopping = false
   var agentTask: Process?
   var quitAfterStop = false
@@ -130,9 +183,23 @@ enum ColorLook: String, CaseIterable {
   }
   @Published var analyzing = false
   @Published var dropping = false
-  @Published var error: String?
+  @Published var error: String? {
+    didSet {
+      if AutoEdition.batch, let error {
+        AutoEdition.log("Ошибка · " + error)
+        DispatchQueue.main.async { exit(1) }
+      }
+    }
+  }
   @Published var activity = ""
-  @Published var outputs: [URL] = []
+  @Published var outputs: [URL] = [] {
+    didSet {
+      if outputs.isEmpty {
+        finishEngine = ""
+        colorReport = nil
+      }
+    }
+  }
   @Published var expectedOutputs = 0
 
   func choose() {
@@ -141,8 +208,27 @@ enum ColorLook: String, CaseIterable {
   }
 
   func openFiles(_ files: [URL]) {
-    guard !editingReel, !analyzing else { return }
+    guard !editingReel, !analyzing, !files.isEmpty else { return }
+    let previous = reelFiles
     appendSources(files)
+    guard AutoEdition.enabled, autoImport, agent == .qwen, previous != reelFiles else { return }
+    pendingImport?.cancel()
+    let batch = reelFiles
+    let work = DispatchWorkItem { [weak self] in
+      guard let self, self.autoImport, self.agent == .qwen, self.reelFiles == batch,
+        !self.analyzing, !self.editingReel, self.error == nil else { return }
+      do {
+        let target = try AutoEdition.destination()
+        self.startMontage(to: target, automatic: true)
+      } catch { self.presentError(error.localizedDescription) }
+    }
+    pendingImport = work
+    DispatchQueue.main.asyncAfter(deadline: .now() + (AutoEdition.batch ? 0 : 1.2), execute: work)
+  }
+
+  func cancelPendingImport() {
+    pendingImport?.cancel()
+    pendingImport = nil
   }
 
   func appendSources(_ files: [URL]) {

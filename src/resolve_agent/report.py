@@ -1,0 +1,151 @@
+"""Self-contained, local comparison of the exact frames used to finish a film."""
+import base64
+from html import escape
+from io import BytesIO
+from pathlib import Path
+import subprocess
+
+from PIL import Image
+
+from reel import FPS
+from .media import FF
+from .review import proof
+
+NAME = 'AquaLens-Color.html'
+TITLES = dict(raw='Исходный цвет', A='A · Основа', B='B · Микшер', C='C · Слой', E='E · Контраст')
+REASONS = dict(exposure='Слишком сильно меняется яркость.', clipping='Теряются светлые или тёмные детали.',
+               yellow='Появляется слишком много жёлтого.', water='Вода теряет свой цвет.',
+               orange='Оранжевые участки заметно желтеют.',
+               cast='Слишком много синего или окрашиваются светлые детали.',
+               flat='Теряется контраст.', similar='Разница с основой слишком мала.')
+
+STYLE = """
+:root {color-scheme:dark;--mint:#80dfcf;--quiet:#b8cdd3;--line:#304953}
+* {box-sizing:border-box}
+body {background:#071821;color:#f3f8fa;margin:0;font:16px/1.48 system-ui,sans-serif}
+main {max-width:1180px;margin:auto;padding:40px clamp(16px,4vw,50px)}
+header {margin-bottom:32px}
+h1,h2,p,figure {margin:0}
+h1 {font-size:clamp(32px,5vw,48px);letter-spacing:-.045em;line-height:1.2;margin:12px 0}
+h2 {font-size:21px;letter-spacing:-.025em}
+p {max-width:80ch;color:var(--quiet);margin-top:8px}
+small {font-size:13px;color:var(--quiet);font-variant-numeric:tabular-nums}
+a {color:var(--mint);text-underline-offset:4px}
+.brand {font-weight:650;letter-spacing:.04em;color:var(--mint)}
+.line {display:flex;justify-content:space-between;align-items:baseline;gap:10px;flex-wrap:wrap}
+section {padding:24px 0 36px;border-top:1px solid var(--line)}
+.options {display:flex;flex-wrap:wrap;align-items:center;gap:6px;margin-top:18px}
+input {position:absolute;opacity:0;width:1px;height:1px}
+label {border:1px solid var(--line);color:var(--quiet);padding:6px 13px;border-radius:24px;cursor:pointer;font-size:14px}
+input:focus-visible+label {outline:3px solid white;outline-offset:2px}
+input:checked+label {color:#021919;background:var(--mint);border-color:transparent}
+label:hover {border-color:var(--mint)}
+figure {display:none;order:2;width:100%;margin-top:6px}
+input:checked+label+figure {display:block}
+.pair {display:grid;grid-template-columns:minmax(0,1.95fr) minmax(0,1fr);gap:10px}
+img {display:block;width:100%;height:auto;aspect-ratio:16/9;object-fit:contain;background:#040f13;border-radius:7px}
+.detail {display:flex;flex-direction:column;justify-content:center;gap:8px}
+figcaption {font-size:14px;color:var(--quiet);margin-top:10px}
+details {margin-top:14px;font-size:14px}
+summary {color:var(--mint);cursor:pointer}
+@media(max-width:700px){.pair {grid-template-columns:1fr}.detail {max-width:480px}label {padding:6px 10px}main{padding-top:24px}}
+"""
+
+
+def jpeg(image, width=900):
+    if image.width > width:
+        image = image.resize((width,round(width*image.height/image.width)),Image.Resampling.LANCZOS)
+    out = BytesIO()
+    image.save(out,format='JPEG',quality=89,subsampling=0)
+    return 'data:image/jpeg;base64,'+base64.b64encode(out.getvalue()).decode('ascii')
+
+
+def original(folder, job, i, frame):
+    # The ungraded track has the same crop, camera path and frame rate as the proofs.
+    path = folder/'media'/f"{job['run']}-{i+1:03}-raw.mov"
+    data = subprocess.check_output(FF+['-ss',f'{frame/FPS:.8f}','-i',path,'-map','0:v:0',
+        '-vf','scale=in_color_matrix=bt709:out_range=full,format=rgb24',
+        '-frames:v','1','-an','-f','rawvideo','-'], timeout=20)
+    return Image.frombytes('RGB',(1920,1080),data)
+
+
+def clock(frame):
+    minutes, seconds = divmod(frame/FPS,60)
+    return f'{int(minutes)}:{seconds:04.1f}'.replace('.',',')
+
+
+def section(folder, job, info, verdict, i, offset):
+    clip, row = job['clips'][i], verdict['shots'][i]
+    chosen = verdict['choices'][i]
+    times = clip['samples']
+    fade = job['fade'] if i == len(job['clips'])-1 else 0
+    detail = row.get('detail') or clip.get('detail')
+    if detail and times[detail[0]] < clip['frames']-fade:
+        pos, *rect = detail
+    else:
+        rect = None
+        pos = min((j for j,t in enumerate(times) if t < clip['frames']-fade),
+                  key=lambda j:abs(2*times[j]-clip['frames']))
+    at = times[pos]
+    cut = info['cuts'][i]
+    source = escape(info['sources'][cut['source']])
+    panels = []
+    for k,name in TITLES.items():
+        if k in ('B','C') and not clip['mix']:
+            continue
+        if k == 'raw':
+            image = original(folder,job,i,at)
+            caption = 'Исходные цвета с тем же кадрированием, что в фильме.'
+        else:
+            image = proof(folder,k,i,pos)
+            reason = row.get('veto',{}).get(k)
+            caption = ('В фильме' if k == chosen else REASONS.get(reason,'Вариант для сравнения.'))
+        crop = ''
+        if rect:
+            crop = (f'<div class="detail"><img alt="Деталь крупнее" src="{jpeg(image.crop(rect))}">'
+                    '<small>Увеличенный участок того же кадра</small></div>')
+        mark = ' checked' if k == chosen else ''
+        key = f's{i}-{k}'
+        panels.append(f'<input type="radio" name="shot{i}" id="{key}"{mark}>'
+                      f'<label for="{key}">{name}</label><figure>'
+                      f'<div class="{"pair" if crop else "single"}">'
+                      f'<img src="{jpeg(image)}" alt="{name}">{crop}</div>'
+                      f'<figcaption>{caption}</figcaption></figure>')
+    note = escape(str(row.get('note',''))[:600])
+    if row.get('reviewed'):
+        note = f'<details><summary>Комментарий локальной модели</summary><p>{note}</p></details>'
+    else:
+        note = f'<p>{note}</p>'
+    reasons = [f'{TITLES[key]} · {REASONS[reason]}' for key,reason in row.get('veto',{}).items()
+               if reason in REASONS and reason != 'similar' and key in TITLES]
+    exclusions = ('<p><small>'+'<br>'.join(reasons)+'</small></p>') if reasons else ''
+    zoom = f" · Увеличение {(clip['zoom']-1)*100:.1f}%".replace('.',',') if 'zoom' in clip else ''
+    return (f'<section><div class="line"><h2>{i+1:02} &nbsp; {TITLES[chosen]}</h2>'
+            f'<a href="AquaLens.mp4#t={offset/FPS:.3f}">Смотреть с {clock(offset)} ↗</a></div>'
+            f'<small>{source} · Кадр в исходнике {clock(round(cut["start"]*FPS)+at)}'
+            f' · В фильме {clock(offset+at)}{zoom}</small>'
+            f'<div class="options">{"".join(panels)}</div>{exclusions}{note}</section>')
+
+
+def write(folder, job, info, verdict, directory):
+    """A read-only HTML file with embedded proofs, no scripts or remote assets."""
+    target = Path(directory)/NAME
+    engine = 'DaVinci Resolve' if info['engine']=='Resolve' else 'AquaLens'
+    seconds = f"{info['frames']/FPS:.1f}".replace('.',',')
+    header = f"""<!doctype html><html lang="ru"><meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<meta http-equiv="Content-Security-Policy" content="default-src 'none'; img-src data:; style-src 'unsafe-inline'">
+<title>Цвет фильма · AquaLens</title><style>{STYLE}</style><main><header>
+<div class="line"><div class="brand">AquaLens Auto &nbsp; / &nbsp; {engine}</div>
+<a href="AquaLens.mp4">Открыть фильм · {seconds} с ↗</a></div>
+<h1>Как выбран цвет</h1>
+<p>Сначала показан выбор агента. Переключайте обработку, чтобы сравнить один и тот же момент.
+Под кадром указаны причины автоматического отсева. Комментарий модели — её визуальная оценка.
+Показаны уменьшенные пробы до кодирования. Фильм остаётся без изменений.</p></header>"""
+    offset = 0
+    with target.open('x',encoding='utf-8') as f:
+        f.write(header)
+        for i,clip in enumerate(job['clips']):
+            f.write(section(folder,job,info,verdict,i,offset))
+            offset += clip['frames']
+        f.write('</main></html>')

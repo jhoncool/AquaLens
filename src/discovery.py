@@ -75,7 +75,7 @@ def best_ids(samples, events, cap):
     # Сначала оставляем представительство разных записей, затем добираем лучшие события.
     def score(k):
         event = events[k]
-        return event['score'] + (20 if event.get('_detail') else 0)
+        return event['score'] + (20 if event.get('_detail') or event.get('_supported') else 0)
     ordered = sorted(samples, key=score, reverse=True)
     chosen, seen = [], set()
     for k in ordered:
@@ -138,7 +138,16 @@ def detail_candidates(windows, found, stats):
             if len(picks) == 3:
                 break
         ordered.extend((i, -best, k) for i, k in enumerate(picks))
-    return {k: -score if i == 0 else 0. for i, score, k in sorted(ordered)[:12]}
+    # A film can contain a tiny school in open water and a close reef
+    # encounter. Inspect both even when the reef was found on the first pass.
+    marked = sorted((key for key,w in windows.items() if w.point.detail and not w.point.cut),
+                    key=lambda k: -windows[k].point.detail.strength)
+    result = {key:0. for key in marked[:6]}
+    for i,score,k in sorted(ordered):
+        if len(result) >= 12:
+            break
+        result.setdefault(k,-score if i == 0 else 0.)
+    return result
 
 
 def review_details(inputs, session, stats, windows, found, trim):
@@ -153,29 +162,70 @@ def review_details(inputs, session, stats, windows, found, trim):
         base = dict(amount=.94, warmth=.22, water=.12, contrast=.74, detail=.30, exposure=0.)
         grade = grade_for_interval(stats[w.source]['_points'], at, .1, base)
         shot = dict(source=w.source, start=at, span=.1)
-        jobs.append(job(inputs, shot, [at], [dict(grade, amount=0.), grade]))
+        if w.point.detail:
+            grade['faunaPower'] = .85
+        probe = job(inputs, shot, [at], [dict(grade, amount=0.), grade])
+        if w.point.detail:
+            probe['magnify'] = True
+        jobs.append(probe)
     with render_proofs(trim, jobs) as frame:
         # На сдвоенной пробе модель может измерить рамку от общей ширины листа.
         # Сетку наносим только на копию. Чистый исходник остаётся слева.
-        rows = [(f'ID {k}    V{windows[k].source+1}   {windows[k].point.at:.2f}s    '
-                 'Original                         Anchor grid, percent',
-                 [frame(i, 0, 0), grid(frame(i, 0, 1))]) for i, k in enumerate(candidates)]
+        rows = []
+        magnified = any(windows[k].point.detail for k in candidates)
+        for i,k in enumerate(candidates):
+            w = windows[k]
+            raw, view = frame(i,0,0), frame(i,0,1)
+            label, detail = 'Original', None
+            if mark := w.point.detail:
+                width,height = raw.size
+                x,y = max(0.,min(.75,mark.x-.125)),max(0.,min(.75,mark.y-.125))
+                region = (x*width,y*height,(x+.25)*width,(y+.25)*height)
+                raw, detail = raw.crop(region), view.crop(region)
+                view.thumbnail((480,480), Image.Resampling.LANCZOS)
+                label = 'Detail 4x'
+            pictures = [raw,detail or view,grid(view)] if magnified else [raw,grid(view)]
+            rows.append((f'ID {k}    V{w.source+1}   {w.point.at:.2f}s    '
+                         f'{label}      Rightmost grid, percent',pictures))
 
-    def validate(d):
-        if d.get('events') == []:
+    def inspect(keys):
+        def validate(d):
+            if d.get('events') == []:
+                return {}
+            return validated_events(d, {k:windows[k] for k in keys})
+        selected = [row for k,row in zip(candidates,rows) if k in keys]
+        try:
+            return session.consult(dict(detailReview=True,ids=list(keys)),
+                                   rowsheets(selected,480,270,4),validate)
+        except (LocalReplyError,ValueError):
+            session.warnings.append('Дополнительная проверка деталей не дала ответа. Сохранён первый отбор.')
             return {}
-        return validated_events(d, {k:windows[k] for k in candidates})
 
-    try:
-        confirmed = session.consult(dict(detailReview=True), rowsheets(rows, 480, 270, 4), validate)
-    except (LocalReplyError, ValueError):
-        session.warnings.append('Дополнительная проверка деталей не дала ответа. Сохранён первый отбор.')
-        confirmed = {}
+    confirmed = inspect(candidates)
+    # The scout can describe only the largest group on a sheet. Give omitted
+    # crops one separate look. Never retry a negative classification.
+    missing = [k for k in candidates if windows[k].point.detail and k not in confirmed]
+    if missing and len(missing) < len(candidates):
+        confirmed.update(inspect(missing))
     for k, event in confirmed.items():
-        if (event['confidence'] >= 68 and event['score'] >= 66 and event.get('box')
+        mark = windows[k].point.detail
+        # Visual interest is not identification confidence. A small school
+        # can score low for size despite several independent observations.
+        supported = bool(mark and mark.strength >= .72 and event['focus'] in ('school','single')
+                         and event['confidence'] >= 76 and event['score'] >= 50)
+        minimum = 58 if mark and event['confidence'] >= 80 else 66
+        if (event['confidence'] >= 68 and (supported or event['score'] >= minimum) and event.get('box')
                 and event['focus'] in ('single', 'school')):
             # Два варианта одного кадра не подтверждают действие.
             event['event'] = 'detail' if event['focus'] == 'single' else 'school'
+            if mark:
+                event['_pattern'] = mark.kind
+            if supported:
+                event['_supported'] = True
+                # A mixed-script species name may have been rejected by
+                # caption(). The verified shape and location still count.
+                if event['subject'] == 'Подводная сцена':
+                    event['subject'] = 'Стая' if event['focus'] == 'school' else 'Объект крупно'
             found[k] = event
     for k, quality in candidates.items():
         if quality < .8:
@@ -240,5 +290,9 @@ def discover(inputs, session, trim=None):
         inspect()
     if not samples:
         raise ValueError('Нет кадров для выбора сюжета')
-    session.finish(f'Записей {len(inputs)}. Рассмотрено серий {count}, для режиссёра отобрано {len(samples)}.')
+    note = f'Записей {len(inputs)}. Рассмотрено серий {count}, для режиссёра отобрано {len(samples)}.'
+    verified = sum(bool(e.get('_supported')) for e in events.values())
+    if verified:
+        note += f' На увеличениях подтверждено встреч — {verified}.'
+    session.finish(note)
     return samples, events, stats

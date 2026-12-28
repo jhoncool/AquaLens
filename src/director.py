@@ -218,7 +218,7 @@ def fit_frames(rows, budget):
 
 
 def assemble(inputs, samples, limit, reply, stats=None, calm=True, max_cuts=MAX_SCENES,
-             automatic=False):
+             automatic=False, runs=None):
     """Модель выбирает порядок и акценты, код ограничивает время и проверяет пересечения."""
     rows = []
     seen = set()
@@ -247,6 +247,7 @@ def assemble(inputs, samples, limit, reply, stats=None, calm=True, max_cuts=MAX_
                  "reef": "Деталь рифа", "water": "Общий план"}[focus]
         anchor = item.get('anchor') if automatic else None
         rows.append(dict(source=source, center=center, photo=photo, frames=frames,
+                         protected=runs.get(key) if runs else None,
                          anchor=anchor if type(anchor) in (float, int) and 0 < anchor < 1 else .5,
                          action=automatic and item.get('action') is True,
                          grade=grade, **hints,
@@ -305,8 +306,10 @@ def assemble(inputs, samples, limit, reply, stats=None, calm=True, max_cuts=MAX_
         start = min(high-span, max(low, center - span*(0 if r["photo"] else anchor)))
         points = stats[source].get("_points") if stats else None
         action = r.pop('action')
+        protected = r.pop('protected')
         if calm and points and not r["photo"]:
-            start, frames = steady_window(points, start, frames, center, low, high, FPS, action)
+            start, frames = steady_window(points, start, frames, center, low, high, FPS, action,
+                                          protect=protected)
             span = frames / FPS
         r.update(start=max(0, start), span=span, frames=frames)
         chosen.append(r)
@@ -332,7 +335,7 @@ def assemble(inputs, samples, limit, reply, stats=None, calm=True, max_cuts=MAX_
                 sound=sound, shots=chosen)
 
 
-def export_plan(inputs, options, proposal, out, trim):
+def planned_shots(inputs, options, proposal):
     shots = []
     for row in proposal["shots"]:
         src, start, span = row["source"], row["start"], row["span"]
@@ -347,6 +350,11 @@ def export_plan(inputs, options, proposal, out, trim):
         shots.append(Shot(m, start, span, row["frames"]))
     if not 1 <= len(shots) <= MAX_SCENES or sum(s.frames for s in shots)>180*FPS:
         raise ValueError("Неверная длительность плана")
+    return shots
+
+
+def export_plan(inputs, options, proposal, out, trim):
+    shots = planned_shots(inputs, options, proposal)
     render(inputs, shots, out, trim, dict(options, mode="mixed"))
 
 
@@ -359,3 +367,10 @@ if __name__ == "__main__":
             json.dump(result, f, allow_nan=False)
     elif sys.argv[1] == "export":
         export_plan(data["inputs"], data["options"], data["proposal"], sys.argv[2], sys.argv[3])
+    elif sys.argv[1] in ("auto", "auto-quiet"):
+        from resolve_agent.finish import automatic
+        queue = planned_shots(data["inputs"], data["options"], data["proposal"])
+        automatic(data["inputs"], data["options"], queue, sys.argv[2], sys.argv[3],
+                  launch=sys.argv[1] == "auto")
+    else:
+        raise ValueError("Неизвестная команда")

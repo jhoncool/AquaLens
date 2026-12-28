@@ -78,6 +78,7 @@ def correct(source, duration, out, trim, codec, look="reefVivid"):
         base = dict(amount=.97, warmth=.21, water=.12, contrast=.63, detail=.34, exposure=.015)
         grade = grade_for_interval(points, 0., duration, base)
         grade["reefLook"] = look
+        grade["faunaPower"] = .85
     else:
         grade = analyze(str(source), duration)
         if look in ("gentle", "vivid"):

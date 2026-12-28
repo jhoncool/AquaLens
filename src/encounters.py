@@ -36,7 +36,11 @@ def rapid_window(points, at):
 
 def encounter_score(event, points, at):
     """Единый порог для повторной проверки и защиты уверенных наблюдений."""
-    if event['confidence'] < 68 or event['score'] < 66 or event['subject'] == 'Подводная сцена':
+    supported = event.get('_supported',False)
+    confirmed = supported or (event.get('_pattern') and event['confidence'] >= 80)
+    interest = max(66, event['score']) if supported else event['score']
+    if (event['confidence'] < 68 or interest < (58 if confirmed else 66)
+            or event['subject'] == 'Подводная сцена'):
         return 0.
     close = event.get('focus') == 'single' or event['event'] == 'detail'
     action = event['event'] in ('appearance', 'feeding', 'hunt', 'interaction', 'passing', 'turn')
@@ -46,9 +50,19 @@ def encounter_score(event, points, at):
         anchor = min(points, key=lambda p: abs(p.at-at))
         if anchor.color[3] < 6 or anchor.color[3] > 96 or anchor.cut:
             return 0.
-    score = .68*event['score'] + .32*event['confidence'] + (7 if close else 3 if action else 0)
+    score = .68*interest + .32*event['confidence'] + (7 if close else 3 if action else 0)
+    if event.get('_pattern'):
+        # Repeated visual evidence plus an independent enlarged inspection.
+        score += 10 if confirmed else 5
     if rapid_window(points, at):
-        score -= 15
+        # An abrupt pan just after a clear close-up can dominate the cost
+        # around the anchor. A continuous, readable approach still gives the
+        # editor usable footage on one side. Never waive the cut guard.
+        approach = [p for p in points if at-1.5 <= p.at <= at]
+        steady = (supported and len(approach) >= 4 and not any(p.cut for p in approach)
+                  and sum(bool(p.detail and p.detail.kind == event.get('_pattern')
+                               and risk(p) < .95) for p in approach) >= .7*len(approach))
+        score -= 6 if steady else 15
     return score if score >= 67 else 0.
 
 
@@ -122,20 +136,33 @@ def priorities(samples, events, stats, options):
     # У одной длинной записи могут быть и завязка, и несколько независимых
     # встреч. В подборке сначала даём место разным файлам. Добавочные опоры
     # требуют смены действия или крупности, а не только сдвига камеры.
-    for unconfirmed, _, key in sorted(ranked, key=lambda row: -row[1]):
+    def extra_priority(row):
+        return not events[row[2]].get('_supported'), -row[1]
+    for unconfirmed, _, key in sorted(ranked, key=extra_priority):
         if len(selected) >= cap:
             break
         if unconfirmed or key in selected:
             continue
         src, at, _ = samples[key]
         same = [k for k in selected if samples[k][0] == src]
-        if not same or (len(stats) > 1 and len(same) >= 2):
-            continue
         ev = events[key]
-        if ev['confidence'] < 78 or ev['score'] < 75:
+        if not same:
             continue
-        if any(abs(at-samples[k][1]) < 5 or
-               (ev['event'], ev.get('focus')) == (events[k]['event'], events[k].get('focus'))
+        if len(stats) > 1 and len(same) >= 2:
+            # An establishing view may have taken one slot already. Do not
+            # drop one of two independently verified, different close-ups.
+            cues = {events[k].get('_pattern') for k in same if events[k].get('_supported')}
+            if not (len(same) == 2 and ev.get('_supported') and cues and ev.get('_pattern')
+                    and ev['_pattern'] not in cues):
+                continue
+        if ((ev['confidence'] < 78 and not ev.get('_supported'))
+                or (ev['score'] < 75 and not ev.get('_pattern'))):
+            continue
+        # A corroborated close-up can follow an establishing view quite
+        # quickly. Still leave space for both shots and reject repetitions.
+        if any(abs(at-samples[k][1]) < (3.5 if ev.get('_supported') or events[k].get('_supported') else 5) or
+               (ev['event'], ev.get('focus'), ev.get('_pattern')) ==
+               (events[k]['event'], events[k].get('focus'), events[k].get('_pattern'))
                for k in same):
             continue
         family = repeat_family(events, key)
@@ -145,7 +172,7 @@ def priorities(samples, events, stats, options):
         selected.append(key)
         repeats.update(family)
         previews.append(preview)
-    return selected if len(selected) > 1 else []
+    return selected if len(selected) > 1 or any(events[k].get('_supported') for k in selected) else []
 
 
 def fallback_cut(key, event):

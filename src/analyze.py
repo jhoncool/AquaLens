@@ -81,7 +81,7 @@ def parse_grade(d):
                 reason=str(d.get('reason', ''))[:180], **{k: d[k]/100 for k in bounds})
 
 
-def ask(skill, prompt, sheets, parse, timeout=180, direct=False):
+def ask(skill, prompt, sheets, parse, timeout=180, direct=False, *, list_field=None):
     """Маршрут задаёт только приложение, никогда не план или ответ модели."""
     agent = os.environ.get("AQUALENS_AGENT", "qwen")
     if agent not in ("qwen", astra.MODEL):
@@ -103,7 +103,7 @@ def ask(skill, prompt, sheets, parse, timeout=180, direct=False):
                 raise LocalReplyError("Локальный oMLX не смог завершить анализ") from error
         else:
             out = local_reply(skill, prompt, ['@'+str(path) for path in images], timeout)
-    return decode_reply(out, parse)
+    return decode_reply(out, parse, list_field=list_field)
 
 
 class LocalReplyError(RuntimeError):
@@ -129,7 +129,19 @@ def local_reply(skill, prompt, images, timeout):
     return out
 
 
-def decode_reply(out, parse):
+def decode_reply(out, parse, *, list_field=None):
+    # Some local models omit the envelope on lists of events or votes.
+    # Only allow a complete top-level list for roles that explicitly opt in.
+    if list_field:
+        text = out.strip()
+        if text.startswith('```') and text.endswith('```'):
+            text = text.split('\n', 1)[-1][:-3].strip()
+        if text.startswith('['):
+            rows = json.loads(text)
+            result = parse({list_field: rows})
+            if result is not None:
+                return result
+            raise ValueError("Не удалось прочитать список агента")
     decoder = json.JSONDecoder()
     for idx in reversed(range(len(out))):
         if out[idx] == '{':

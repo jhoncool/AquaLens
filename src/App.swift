@@ -90,7 +90,8 @@ struct Home: View {
       Image(systemName: "water.waves").font(.system(size: 26, weight: .medium))
         .foregroundStyle(aqua).accessibilityHidden(true)
       HStack(alignment: .firstTextBaseline, spacing: 8) {
-        Text("AquaLens").font(.system(size: 20, weight: .semibold))
+        Text(AutoEdition.enabled ? "AquaLens Auto" : "AquaLens")
+          .font(.system(size: 20, weight: .semibold))
         if let version = Bundle.main.object(forInfoDictionaryKey: "CFBundleShortVersionString")
           as? String, !version.isEmpty
         {
@@ -102,6 +103,12 @@ struct Home: View {
       Label(s.agent.label, systemImage: s.agent == .qwen ? "desktopcomputer" : "cloud")
         .foregroundStyle(s.agent == .qwen ? Color.secondary : aqua)
       Menu {
+        if AutoEdition.enabled {
+          Toggle("Автомонтаж при добавлении", isOn: $s.autoImport).disabled(s.agent != .qwen)
+          Toggle("Разрешить запуск Resolve", isOn: $s.launchResolve)
+            .help("При запуске Resolve может ненадолго выйти вперёд. Если выключить, используется только готовое фоновое подключение.")
+          Divider()
+        }
         Picker("Агент", selection: Binding(get: { s.agent }, set: { s.chooseAgent($0) })) {
           Text("Qwen · на Mac").tag(AnalysisAgent.qwen)
           Text("GPT-6.3 Astra · Codex CLI").tag(AnalysisAgent.astra)
@@ -132,7 +139,9 @@ struct Home: View {
           )
           .accessibilityHidden(true)
           Text("Перетащи видео сюда").font(.title2.weight(.semibold))
-          Text("Один или несколько файлов MP4 или MOV").foregroundStyle(.secondary)
+          Text(s.autoImport && s.agent == .qwen
+            ? "Qwen соберёт фильм на Mac и сохранит его в Фильмы / AquaLens"
+            : "Один или несколько файлов MP4 или MOV").foregroundStyle(.secondary)
           Button(action: s.choose) {
             Label("Выбрать видео…", systemImage: "plus").padding(.horizontal, 8)
           }.controlSize(.large).buttonStyle(.borderedProminent).padding(.top, 3)
@@ -207,6 +216,13 @@ struct Home: View {
             : "Сохранено \(s.outputs.count) из \(s.expectedOutputs)"
         )
         .lineLimit(1).truncationMode(.middle)
+        if !s.finishEngine.isEmpty {
+          Text(s.finishEngine == "Resolve" ? "DaVinci Resolve" : "AquaLens")
+            .foregroundStyle(.secondary)
+        }
+        if let report = s.colorReport {
+          Button("Сравнить цвет") { NSWorkspace.shared.open(report) }
+        }
         Button("Показать в Finder") { NSWorkspace.shared.activateFileViewerSelecting(s.outputs) }
       } else {
         Label("Оригиналы останутся на месте", systemImage: "checkmark.shield").foregroundStyle(
@@ -238,7 +254,18 @@ struct Home: View {
       } else {
         VStack(alignment: .leading, spacing: 20) {
           sources
-          Text("Что сделать с видео?").font(.system(size: 24, weight: .semibold)).padding(.top, 4)
+          if AutoEdition.enabled {
+            HStack {
+              Toggle("Автомонтаж при добавлении", isOn: $s.autoImport)
+                .toggleStyle(.switch).disabled(s.agent != .qwen)
+              Spacer()
+              Text(s.agent != .qwen ? "Для автозапуска выбери Qwen" :
+                   (s.launchResolve ? "Запуск Resolve разрешён" : "Только фоновый Resolve"))
+                .foregroundStyle(.secondary).font(.callout)
+            }
+          } else {
+            Text("Что сделать с видео?").font(.system(size: 24, weight: .semibold)).padding(.top, 4)
+          }
           actions
           footer
         }.frame(maxWidth: 788).padding(.horizontal, 26).padding(.vertical, 24)
@@ -277,6 +304,18 @@ struct Home: View {
   let studio = Studio()
   var window: NSWindow!
   func applicationDidFinishLaunching(_ notification: Notification) {
+    if AutoEdition.batch {
+      let args = CommandLine.arguments.dropFirst(2)
+      if args.contains("--h264") { studio.hevc = false }
+      if let value = args.first(where: { $0.hasPrefix("--seconds=") }) {
+        studio.limitAgent = true
+        studio.lengthText = String(value.dropFirst("--seconds=".count))
+      }
+      let files = args.filter { !$0.hasPrefix("--") }.map { URL(fileURLWithPath: $0) }
+      if files.isEmpty { studio.presentError("Нет видео для монтажа.") }
+      else { studio.openFiles(files) }
+      return
+    }
     let menu = NSMenu()
     let main = NSMenu()
     main.addItem(
@@ -311,7 +350,7 @@ struct Home: View {
       styleMask: [.titled, .closable, .miniaturizable, .resizable], backing: .buffered, defer: false
     )
     window.delegate = self
-    window.title = "AquaLens"
+    window.title = AutoEdition.enabled ? "AquaLens Auto" : "AquaLens"
     window.appearance = NSAppearance(named: .darkAqua)
     window.isReleasedWhenClosed = false
     window.contentView = NSHostingView(rootView: Home(s: studio))
@@ -370,7 +409,7 @@ struct Home: View {
     @MainActor static func main() {
       let app = NSApplication.shared
       let delegate = Delegate()
-      app.setActivationPolicy(.regular)
+      app.setActivationPolicy(AutoEdition.batch ? .prohibited : .regular)
       app.delegate = delegate
       withExtendedLifetime(delegate) { app.run() }
     }

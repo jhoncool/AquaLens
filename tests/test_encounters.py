@@ -265,6 +265,16 @@ class ContinuityTests(unittest.TestCase):
         soften_grade(original)
         self.assertAlmostEqual(original['amount'], BASE['amount']*.84)
 
+    def test_softer_contrast_does_not_restore_cyan_on_close_reef(self):
+        for blue in (.0,.037,.1):
+            grade = dict(BASE,light=dict(blue=blue,dim=0.,spot=.02))
+            soften_grade(grade)
+            self.assertGreater(grade['amount'],.90)
+            self.assertLess(grade['contrast'],BASE['contrast'])
+        dim = dict(BASE,light=dict(blue=.03,dim=.75))
+        soften_grade(dim)
+        self.assertAlmostEqual(dim['amount'],BASE['amount']*.84)
+
     def test_blue_water_is_not_evidence_of_blue_pigment(self):
         water = Image.new('RGB', (160,90), (10,80,210))
         actor = dict(box=[.15,.2,.85,.7], name='Силуэт')

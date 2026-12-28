@@ -188,49 +188,105 @@ def plan(inputs, moments, settings):
     return body + [chosen[0]]
 
 
+def wait_for_cut(process, path):
+    """Allow a slow 4K ProRes export to finish while it is writing data."""
+    previous = idle = 0
+    # Before timing out, distinguish a stalled export from a heavy scene.
+    # A second limit also bounds a broken encoder that never stops writing.
+    for elapsed in range(30, 1801, 30):
+        try:
+            return process.wait(timeout=30)
+        except sp.TimeoutExpired:
+            size = path.stat().st_size if path.exists() else 0
+            idle = 0 if size > previous else idle+30
+            previous = size
+            if idle >= 240 or elapsed >= 1800:
+                raise sp.TimeoutExpired(process.args,elapsed) from None
+
+
+def cut_source(trim, item, shot, settings, src, *, original=False, camera=None):
+    m = shot.moment
+    if original:
+        grade = dict(amount=0, warmth=0, water=0, contrast=0, detail=0, exposure=0)
+    else:
+        grade = grade_for_interval(m.probes, shot.start, shot.span, m.grade)
+        if not settings.get("adaptive", True):
+            grade.pop("curve", None)
+    params = dict(grade, stamp=settings.get("stamp", "crop"))
+    if camera:
+        params['cameraPath'] = camera
+    command = [trim, item["path"], src, str(shot.start), str(shot.span),
+               json.dumps(params,allow_nan=False)]
+    with sp.Popen(command) as child:
+        try:
+            code = wait_for_cut(child,Path(src))
+        except BaseException:
+            # Also propagate cancellation of the editor to the native helper.
+            child.kill()
+            raise
+        if code:
+            raise sp.CalledProcessError(code,command)
+
+
+def cut_filters(chosen, k, item, settings, sound, *, apply_fade=True):
+    shot = chosen[k]
+    m = shot.moment
+    last = k == len(chosen)-1
+    frames = shot.frames
+    length = frames/FPS
+    vf = ("scale=1920:1080:flags=lanczos:force_original_aspect_ratio=decrease:force_divisible_by=2,"
+          "pad=1920:1080:(ow-iw)/2:(oh-ih)/2,setsar=1,setpts=PTS-STARTPTS,fps=30,format=yuv420p")
+    if m.photo:
+        vf += ",trim=end_frame=1"
+    vf += f",tpad=stop_mode=clone:stop={frames},trim=end_frame={frames}"
+    fade = min(frames//2, {"fade": 30, "slow": 60, "cut": 0}[settings["ending"]])
+    if apply_fade and last and fade:
+        vf += f",fade=t=out:s={frames-fade-1}:n={fade}"
+    audio = "0:a:0" if sound and item["audio"] and not m.photo else "1:a:0"
+    attack = .12 if k == 0 or chosen[k-1].moment.source != m.source else .04
+    release = (min(length/2, max(.35, fade/FPS)) if last else
+               .12 if chosen[k+1].moment.source != m.source else .06)
+    # Громкие выдохи могут быть на 20–30 дБ выше звука рифа.
+    # Смягчаем только пики, не поднимая шум и тишину между ними.
+    dynamics = ("acompressor=threshold=0.045:ratio=3:attack=12:release=400:knee=2.5,"
+                if audio == "0:a:0" and not settings.get("prompt", "").strip() else "")
+    af = (f"aresample=48000,asetpts=PTS-STARTPTS,{dynamics}apad,atrim=end_sample={frames*1600},"
+          f"afade=t=in:d={min(length/2, attack)},afade=t=out:st={length-release}:d={release}")
+    return vf, audio, af, fade if last else 0
+
+
+def video_encoder(codec):
+    return (["-c:v", "libx265", "-crf", "20", "-preset", "fast", "-tag:v", "hvc1",
+                "-x265-params", "log-level=error:pools=6"] if codec == "hevc" else
+               ["-c:v", "libx264", "-crf", "17", "-preset", "fast"])
+
+
+def join_cuts(ff, base, parts, out, sound, codec):
+    listing = base/"list.txt"
+    listing.write_text("\n".join(parts)+"\n")
+    report("Сохранение готового ролика…")
+    audio_args = ["-c:a", "aac", "-b:a", "192k"] if sound else ["-an"]
+    sp.run(ff+["-f", "concat", "-safe", "1", "-i", listing, "-c:v", "copy"] +
+           audio_args+(["-tag:v", "hvc1"] if codec == 'hevc' else [])+
+           ["-movflags", "+faststart", out], check=True, timeout=120)
+
+
 def render(inputs, chosen, out, trim, settings):
     ff = [root/"video/bin/ffmpeg", "-v", "error", "-nostdin", "-n"]
     sound = settings["sound"] and any(
         not c.moment.photo and inputs[c.moment.source]["audio"] for c in chosen)
-    hevc = settings.get("codec") == "hevc"
-    encoder = (["-c:v", "libx265", "-crf", "20", "-preset", "fast", "-tag:v", "hvc1",
-                "-x265-params", "log-level=error:pools=6"] if hevc else
-               ["-c:v", "libx264", "-crf", "17", "-preset", "fast"])
+    encoder = video_encoder(settings.get('codec'))
     with tempfile.TemporaryDirectory(prefix="aquacut-") as folder:
         base = Path(folder)
         parts = []
         for k, shot in enumerate(chosen):
             m = shot.moment
             item = inputs[m.source]
-            last = k == len(chosen)-1
             name = "стоп-кадр" if m.photo else "видео"
             report(f"Монтаж {k+1} из {len(chosen)} · {name}")
             src = base/f"cut{k}.mov"
-            grade = grade_for_interval(m.probes, shot.start, shot.span, m.grade)
-            if not settings.get("adaptive", True):
-                grade.pop("curve", None)
-            sp.run([trim, item["path"], src, str(shot.start), str(shot.span),
-                    json.dumps(dict(grade, stamp=settings.get("stamp", "crop")))], check=True, timeout=240)
-            frames = shot.frames
-            length = frames/FPS
-            vf = ("scale=1920:1080:flags=lanczos:force_original_aspect_ratio=decrease:force_divisible_by=2,"
-                  "pad=1920:1080:(ow-iw)/2:(oh-ih)/2,setsar=1,setpts=PTS-STARTPTS,fps=30,format=yuv420p")
-            if m.photo:
-                vf += ",trim=end_frame=1"
-            vf += f",tpad=stop_mode=clone:stop={frames},trim=end_frame={frames}"
-            fade = min(frames//2, {"fade": 30, "slow": 60, "cut": 0}[settings["ending"]])
-            if last and fade:
-                vf += f",fade=t=out:s={frames-fade-1}:n={fade}"
-            audio = "0:a:0" if sound and item["audio"] and not m.photo else "1:a:0"
-            attack = .12 if k == 0 or chosen[k-1].moment.source != m.source else .04
-            release = (min(length/2, max(.35, fade/FPS)) if last else
-                       .12 if chosen[k+1].moment.source != m.source else .06)
-            # Громкие выдохи могут быть на 20–30 дБ выше звука рифа.
-            # Смягчаем только пики, не поднимая шум и тишину между ними.
-            dynamics = ("acompressor=threshold=0.045:ratio=3:attack=12:release=400:knee=2.5,"
-                        if audio == "0:a:0" and not settings.get("prompt", "").strip() else "")
-            af = (f"aresample=48000,asetpts=PTS-STARTPTS,{dynamics}apad,atrim=end_sample={frames*1600},"
-                  f"afade=t=in:d={min(length/2, attack)},afade=t=out:st={length-release}:d={release}")
+            cut_source(trim, item, shot, settings, src)
+            vf, audio, af, _ = cut_filters(chosen, k, item, settings, sound)
             part = base/f"p{k}.mov"
             # Звук кодируем в AAC один раз, чтобы стыки не накапливали задержку.
             sp.run(ff+["-i", src, "-f", "lavfi", "-i", "anullsrc=r=48000:cl=stereo",
@@ -240,12 +296,7 @@ def render(inputs, chosen, out, trim, settings):
                    check=True, timeout=180)
             src.unlink()
             parts.append("file "+part.name)
-        listing = base/"list.txt"
-        listing.write_text("\n".join(parts)+"\n")
-        report("Сохранение готового ролика…")
-        audio_args = ["-c:a", "aac", "-b:a", "192k"] if sound else ["-an"]
-        sp.run(ff+["-f", "concat", "-safe", "1", "-i", listing, "-c:v", "copy"] +
-               audio_args+(["-tag:v", "hvc1"] if hevc else [])+["-movflags", "+faststart", out], check=True, timeout=120)
+        join_cuts(ff,base,parts,out,sound,settings.get('codec'))
 
 
 if __name__ == "__main__":

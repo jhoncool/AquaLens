@@ -27,8 +27,9 @@ extension Studio {
 
   func onlyColor() {
     guard !editingReel, !analyzing else { return }
+    cancelPendingImport()
     if reelFiles.isEmpty {
-      openFiles(
+      appendSources(
         pickSources("Выбери одну или несколько записей. Для каждой сохранится отдельная копия."))
     }
     guard let first = reelFiles.first else { return }

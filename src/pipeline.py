@@ -109,7 +109,7 @@ def direction(inputs, samples, events, stats, options, reply):
     try:
         plan = assemble(inputs, samples, limit, dict(reply, cuts=cuts, grades=grades),
                         stats, calm=options.get('calm', True), max_cuts=max_cuts,
-                        automatic=automatic)
+                        automatic=automatic, runs=runs if automatic else None)
     except ValueError:
         return None
     keys = []
@@ -201,6 +201,11 @@ def story(inputs, session, samples, events, stats):
     if omitted:
         detail += ' В план не вошли записи № ' + ', '.join(omitted[:15])
         detail += '…' if len(omitted) > 15 else '.'
+    confirmed = [samples[k][:2] for k,ev in events.items() if ev.get('_supported')]
+    if confirmed:
+        shown = sum(any(s['source'] == src and s['start'] <= t < s['start']+s['span']
+                        for s in plan['shots']) for src,t in confirmed)
+        detail += f' Из {len(confirmed)} встреч, подтверждённых на увеличениях, в план вошло {shown}.'
     session.finish(detail)
     return plan
 

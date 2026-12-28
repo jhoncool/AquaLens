@@ -119,6 +119,14 @@ extension ReelProposal.Cut {
 }
 
 extension Studio {
+  func planDocument(_ proposal: ReelProposal) throws -> SavedPlan {
+    var settings = reel
+    settings.seconds = limitAgent ? (validSeconds ?? 180) : 180
+    settings.stamp = stamp
+    settings.codec = hevc ? "hevc" : "h264"
+    return try SavedPlan(files: reelFiles, options: settings, proposal: proposal)
+  }
+
   func writePlan() {
     guard !analyzing, checkPlan(), let proposal else { return }
     let panel = NSSavePanel()
@@ -129,11 +137,7 @@ extension Studio {
       "План сохранит миниатюры, названия файлов, пожелания и настройки. Для монтажа понадобятся исходники."
     guard panel.runModal() == .OK, let url = panel.url else { return }
     do {
-      var settings = reel
-      settings.seconds = limitAgent ? (validSeconds ?? 180) : 180
-      settings.stamp = stamp
-      settings.codec = hevc ? "hevc" : "h264"
-      let document = try SavedPlan(files: reelFiles, options: settings, proposal: proposal)
+      let document = try planDocument(proposal)
       try JSONEncoder().encode(document).write(to: url, options: .atomic)
       reelError = ""
     } catch {

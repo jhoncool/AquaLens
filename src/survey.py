@@ -1,5 +1,5 @@
 """Лёгкий проход по видео. В модель попадает только выборка с настоящими PTS."""
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from io import BytesIO
 import math
 import re
@@ -10,6 +10,7 @@ import numpy as np
 from PIL import Image
 
 import corals
+import subjects
 
 # OpenCV есть не у всех установок агента. Без него остаётся фазовая корреляция.
 try:
@@ -32,6 +33,7 @@ class Probe:
     activity: float = 0.  # локальные изменения на фоне движения камеры
     light: tuple = (0., 0., 0., 0.)  # зелёная вода, темнота, пятно света, взвесь
     corals: list | None = None
+    detail: subjects.Detail | None = None
 
 
 def conditions(r, g, b, sharpness):
@@ -122,6 +124,7 @@ def candidate_indices(points, count, calm=True, actions=False):
         return []
     n = min(len(points), max(1, count))
     detail = max(.035, float(np.median([p.sharpness for p in points])))
+    marked = subjects.confirmed(points,risk) if actions else set()
     result = []
     for group in np.array_split(np.arange(len(points)), n):
         mid = (group[0]+group[-1])*.5
@@ -132,7 +135,7 @@ def candidate_indices(points, count, calm=True, actions=False):
             motion = sum(risk(v) for v in neighbors)/len(neighbors)
             # Отдельное движение полезно даже на неподвижном общем плане.
             event = .43*p.activity/(1+motion) if actions and not p.cut else 0.
-            return (event + .3*min(1.4, p.sharpness / detail)
+            return (event + (1.35 if i in marked else 0.) + .3*min(1.4, p.sharpness / detail)
                     + .2*min(.9, p.change*8)
                     - (.72 if calm else .25)*motion
                     - .25*abs(i-mid)/len(group) - .4*(p.color[3] < 8))
@@ -181,6 +184,8 @@ def survey(ffmpeg, file, duration, count, calm=True, sequences=None):
                 points.append(point)
                 ambient = blue_excess(point.color) > .06 and point.light[1] < .6 and point.light[2] < .26
                 left, top, right, bottom = bounds[-1]
+                if sequences is not None and ambient:
+                    point.detail = subjects.detail(frame[top:bottom, left:right],cv2)
                 detections.append(corals.candidates(frame[top:bottom, left:right], cv2) if ambient else [])
                 offsets.append(spool.tell())
                 Image.fromarray(frame).save(spool, format="JPEG", quality=91)
@@ -216,9 +221,13 @@ def survey(ffmpeg, file, duration, count, calm=True, sequences=None):
             corals.follow(points, detections, luminance, cv2)
 
         picks = []
+        marked = subjects.confirmed(points,risk) if sequences is not None else set()
         for i in candidate_indices(points, count, calm, actions=sequences is not None):
             anchor = read(i)
-            picks.append((points[i], anchor))
+            point = points[i]
+            if point.detail and i not in marked:
+                point = replace(point, detail=None)
+            picks.append((point, anchor))
             if sequences is not None:
                 sequences.append([(points[j].at, anchor if j == i else read(j))
                                   for j in neighbors(points, i, 1. if rate == 2 else .75)])
@@ -231,7 +240,7 @@ def risk(p):
             min(.9, max(0., p.change-.08)*6) + 2.*p.cut)
 
 
-def steady_window(points, start, frames, center, low, high, fps=30, action=False):
+def steady_window(points, start, frames, center, low, high, fps=30, action=False, protect=None):
     """Опора внутри окна. Коротко подрезаем край, если сдвиг не убирает рывок."""
     span = frames / fps
     if not points or span < 1:
@@ -242,6 +251,12 @@ def steady_window(points, start, frames, center, low, high, fps=30, action=False
         return start, frames
     margin = min(1.1, .30*span) if action else min(.48, .18*span)
     before, after = min(margin, max(0., center-low)), min(margin, max(0., high-center))
+    if protect:
+        first, last = protect
+        if low <= first <= center <= last <= high and last-first+.5 <= span:
+            pad = min(.45,(span-(last-first))/2)
+            before = min(center-low,center-first+pad)
+            after = min(high-center,last-center+pad)
 
     def options(length):
         seconds = length / fps

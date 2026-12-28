@@ -235,6 +235,64 @@ import Foundation
     var soft = school
     soft.reefLook = .reefSoft
     let goldReef = pattern(2), coolReef = pattern(16)
+    // Crossed marks on a turtle's head can have the same local tensor
+    // as branches. In a small isolated patch they must not trigger gold.
+    let scales = goldReef.cropped(to: CGRect(x: 390, y: 20, width: 26, height: 24))
+      .composited(over: waterSide)
+    let unmodified = engine.filter(scales, school)
+    let protected = engine.filter(scales, vivid)
+    for x in stride(from: 388, through: 420, by: 2) {
+      precondition(read(protected, x) == read(unmodified, x), "Золото на одиночном рисунке")
+    }
+    var blueScene = school
+    blueScene.light?.blue = 0.24
+    var fauna = blueScene
+    fauna.faunaPower = 0.85
+    let sea = field(CIColor(red: 0, green: 0.48, blue: 0.73))
+    let flank = field(CIColor(red: 0.21, green: 0.55, blue: 0.42))
+      .cropped(to: CGRect(x: 390, y: 24, width: 23, height: 16)).composited(over: sea)
+    let restored = engine.filter(flank, fauna)
+    let warmFlank = read(restored,402)
+    precondition(warmFlank[0] > warmFlank[1]+24 && warmFlank[1] > warmFlank[2]+15,
+                 "На тёплой чешуе осталась зелень \(warmFlank)")
+    let waterOnly = engine.filter(flank, blueScene)
+    for x in 414...424 {
+      precondition(read(restored,x) == read(waterOnly,x), "Оранжевая кайма со стороны воды")
+    }
+    precondition(read(engine.filter(flank,fauna,0.5),402) == read(flank,402))
+    let violet = field(CIColor(red: 0.63, green: 0.23, blue: 0.74))
+    let purple = read(engine.filter(violet,fauna),402)
+    precondition(purple[0] > purple[1]+45 && purple[2] > purple[1]+60,
+                 "Потеряна записанная фиолетовая отметина")
+    // Same partly clipped pale scales above and below the lateral line.
+    // Their surroundings, not a fixed coordinate, distinguish the two.
+    var sergeant = fauna
+    sergeant.light?.blue = 0.43
+    let ocean = field(CIColor(red: 0, green: 0.50, blue: 0.92))
+    func bars(_ bottom: Int) -> CIImage {
+      var result = ocean
+      for i in 0..<9 {
+        let mark = i % 2 == 0
+          ? CIColor(red: 0, green: 0.22, blue: 0.42)
+          : CIColor(red: 0.21, green: 0.84, blue: 1)
+        result = field(mark).cropped(to: CGRect(x: 385+5*i, y: bottom, width: 5, height: 26))
+          .composited(over: result)
+      }
+      return result
+    }
+    let back = bars(11), underside = bars(27)
+    let backResult = engine.filter(back, sergeant)
+    let top = read(backResult,402), belly = read(engine.filter(underside,sergeant),402)
+    precondition(top[0]-top[2] > belly[0]-belly[2]+12,
+                 "Нет разделения спинки и брюшка \(top) \(belly)")
+    var noFauna = sergeant
+    noFauna.faunaPower = 0
+    for x in [383, 397, 407, 431] {
+      precondition(read(backResult,x) == read(engine.filter(back,noFauna),x),
+                   "Тёплый оттенок на тёмной полосе или в воде")
+    }
+    fauna.faunaPower = 0
+    precondition(read(engine.filter(flank,fauna),402) == read(waterOnly,402))
     let warmBase = read(engine.filter(goldReef, school), 402)
     let softGold = read(engine.filter(goldReef, soft), 402)
     let vividGold = read(engine.filter(goldReef, vivid), 402)

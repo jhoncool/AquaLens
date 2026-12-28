@@ -71,6 +71,7 @@ struct Grade: Equatable, Codable {
   enum ReefLook: String, Codable { case reefSoft, reefVivid }
   var reefLook: ReefLook? = nil
   var reefPower: Double? = nil
+  var faunaPower: Double? = nil
   var amount: Double = 1
   var warmth: Double = 0
   var water: Double = 0
@@ -418,11 +419,28 @@ final class Engine: @unchecked Sendable {
       return vec4(10.0*vec3(d.x*d.x,d.y*d.y,d.x*d.y),1.0-0.5*tracked*(1.0-residual*middle));
     }
     """)
+  // A fin, a turtle's scales and the intersection of two stripes can all
+  // pass a single texture test. Untracked branches must repeat across a
+  // neighbourhood. Average the confidence, not the tensor, so intersecting
+  // long edges do not look like a field of independent small branches.
+  private static let coverage = CIColorKernel(source: """
+    kernel vec4 coverage(__sample field) {
+      float trace = field.r+field.g;
+      float axis = length(vec2(field.r-field.g,2.0*field.b));
+      float density = smoothstep(0.066,0.136,trace-axis)
+                    *(1.0-smoothstep(0.22,0.54,axis/max(0.001,trace)));
+      // Faint but consistently multidirectional relief can disappear
+      // after downscaling. Require much wider agreement for that signal.
+      float faint = smoothstep(0.018,0.043,trace-axis)
+                  *(1.0-smoothstep(0.10,0.295,axis/max(0.001,trace)));
+      return vec4(density,faint,0.0,1.0);
+    }
+    """)
   private static let reefKernel = CIColorKernel(source: """
     kernel vec4 reefLook(__sample base, __sample avg, __sample wide,
                          __sample field, __sample area, __sample region, __sample coral, float power,
                          float measuredPower, float vivid, float split, float width,
-                         __sample detailField, __sample broad) {
+                         __sample detailField, __sample broad, __sample repeating) {
       if (destCoord().x < width*split) return base;
       // Twice the smaller eigenvalue measures variation across the weaker axis.
       float trace = field.r+field.g;
@@ -464,6 +482,15 @@ final class Engine: @unchecked Sendable {
       float light = y+0.092+detail;
       float headroom = min((1.0-light)/hue.r,light/(-hue.b));
       vec3 target = vec3(light)+hue*min(chroma,max(0.0,headroom));
+      float coverage = smoothstep(0.34,0.80,repeating.r)
+                     *(0.59+0.41*smoothstep(0.85,0.985,repeating.r));
+      float uniformRelief = smoothstep(0.68,0.91,repeating.g);
+      coverage = max(coverage,uniformRelief);
+      // When the outline is uncertain, keep some of the underlying hue.
+      // Lower the saturation of inferred yellows on irregular surfaces.
+      vec3 amber = vec3(y+0.052+detail)+vec3(0.383,-0.045,-0.614)*min(0.38,chroma);
+      target = mix(amber,target,max(max(coral.r,uniformRelief),smoothstep(0.66,0.97,repeating.r)));
+      float fallback = mask*coverage;
       // Warm coral. A single hue covers a compact group of branches,
       // retaining changes in brightness and the pale ends of the branches.
       if (coral.r>0.0) {
@@ -500,8 +527,9 @@ final class Engine: @unchecked Sendable {
         float shadowTips = smoothstep(0.045,0.094,avg.b-avg.g)
                          * (1.0-smoothstep(0.29,0.40,area.g));
         valid = max(valid,shadowTips*tip);
-        mask = mix(mask,max(mask,max(branches,shade))*min(contour,grouping)*valid,coral.r);
+        fallback = mix(fallback,max(mask,max(branches,shade))*min(contour,grouping)*valid,coral.r);
       }
+      mask = fallback;
       // Separate a genuine colour from the gold fallback. Fade through
       // the base on uncertain borders, never mix two pigments on an edge.
       float evidence = max(region.r,max(region.g,region.b));
@@ -526,8 +554,90 @@ final class Engine: @unchecked Sendable {
       float tips = smoothstep(0.52,0.78,y)*(1.0-smoothstep(0.94,1.0,y));
       float pale = 1.0-smoothstep(0.12,0.31,abs(base.r-base.b));
       float ivory = min(1.0,y+0.03);
-      color = mix(color,vec3(ivory),0.76*vivid*min(1.0,support)*tips*pale);
+      color = mix(color,vec3(ivory),0.76*vivid*min(1.0,support)*max(coral.r,coverage)*tips*pale);
       return vec4(clamp(color,0.0,1.0),base.a);
+    }
+    """)
+  // A warm mark in blue water can record as green. Look for a local
+  // departure from the water and remaining red before rotating the hue.
+  // Use the original pixel for the edge, never a blurred colour matte alone.
+  private static let warmScales = CIColorKernel(source: """
+    kernel vec4 warmScales(__sample p, __sample left, __sample right) {
+      float mid = smoothstep(0.19,0.34,p.g)*(1.0-smoothstep(0.59,0.76,p.g));
+      float trace = smoothstep(0.036,0.155,p.r)*smoothstep(-0.032,0.067,p.g-p.b);
+      // A dark bar between two brighter markings in blue water.
+      float dark = min(left.g,right.g)-p.g;
+      float light = p.g-max(left.g,right.g);
+      float band = smoothstep(0.029,0.154,max(dark,light));
+      float edge = smoothstep(0.065,0.238,max(abs(left.g-p.g),abs(right.g-p.g)));
+      float bar = max(band,0.51*edge)*smoothstep(0.036,0.120,p.b-p.g);
+      return vec4(mid*trace,smoothstep(0.155,0.305,p.g-p.b),bar,1.0);
+    }
+    """)
+  private static let pigment = CIColorKernel(source: """
+    kernel vec4 pigment(__sample base, __sample p, __sample avg, __sample wide,
+                        __sample area, __sample scales, __sample above, __sample below,
+                        float power, float blue, float green,
+                        float split, float width) {
+      if (destCoord().x < width*split) return base;
+      vec3 near = mix(avg.rgb,p.rgb,0.46);
+      float hue = near.g-near.b;
+      float local = area.b-area.g;
+      float peak = hue+local;
+      float y = dot(base.rgb,vec3(0.2126,0.7152,0.0722));
+      float mid = smoothstep(0.125,0.29,y)*(1.0-smoothstep(0.65,0.84,y));
+      float residual = 0.68*near.r+0.32*wide.r;
+      float red = smoothstep(0.015,0.136,residual-0.45*max(0.0,near.g-0.57));
+      float water = smoothstep(0.01,0.156,local);
+      float rise = smoothstep(-0.014,0.17,peak);
+      float inside = smoothstep(-0.093,0.034,hue)*smoothstep(-0.135,-0.014,p.g-p.b);
+      float blueLight = smoothstep(0.120,0.211,blue);
+      // Across an orange scale both G-B and the weak R channel improve
+      // relative to water. At a colour boundary, roll the gain in gently.
+      float signal = max(0.77*rise*water,red*max(rise,smoothstep(0.0,0.111,hue)));
+      // The shadow side of a small body can have no red samples. Borrow
+      // confidence from adjacent scales, only on its warm side of the edge.
+      float band = smoothstep(0.028,0.32,scales.r)*smoothstep(-0.038,0.055,hue);
+      float mixed = max(band,max(signal,smoothstep(0.013,0.175,hue)));
+      float greenLight = smoothstep(0.08,0.33,green);
+      float warm = greenLight*(0.030+0.12*green);
+      float cluster = max(smoothstep(0.053,0.38,scales.g),smoothstep(0.018,0.14,peak));
+      float strong = smoothstep(0.032,0.246,hue)*greenLight*(0.29+0.71*cluster)*
+                     (1.0-smoothstep(0.37,0.77,green)*0.81);
+      float separate = max(blueLight*mixed,strong);
+      float intact = smoothstep(0.51,0.88,area.r/max(0.12,area.g));
+      float weight = power*inside*mid*separate*(1.0-intact);
+      // Preserve the measured variation along the flank. Raise missing R
+      // in proportion to the remaining chroma. Do not colour a whole mask.
+      float extra = max(0.0,hue-warm);
+      float gain = min(0.47,0.93*extra+0.43*residual+greenLight*0.085+
+                     blueLight*(0.091+0.44*max(0.0,peak)+0.039*red+0.085*band));
+      float r = max(max(base.r,base.g),y)+gain;
+      float shoulder = max(0.0,r-0.88);
+      r = min(0.88,r)+0.12*(1.0-exp(-8.333*shoulder));
+      float g = base.g-min(0.075,0.13*gain);
+      float b = max(0.37*near.b,base.b-gain*(0.40-0.34*greenLight));
+      vec3 result = mix(base.rgb,vec3(r,g,b),weight);
+      // Distinguish a reflected silver bar from a yellow back by the
+      // recorded blue excess. Keep the dark bars and the blue water intact.
+      float silver = smoothstep(0.21,0.39,blue)*smoothstep(0.09,0.24,local)
+                   *smoothstep(0.052,0.14,-hue)
+                   *smoothstep(0.035,0.17,near.g-area.g)*smoothstep(0.49,0.71,y)
+                   *smoothstep(0.011,0.092,near.r)*(1.0-smoothstep(0.32,0.59,near.r));
+      // At a clipped blue highlight we cannot invert the colour loss.
+      // Preserve a modest warm tint with smaller B-G, especially at the
+      // upper edge against blue water. Protect the silvery underside.
+      float top = smoothstep(-0.014,0.022,(above.b-above.g)-(below.b-below.g));
+      float bars = smoothstep(0.264,0.305,local)*smoothstep(0.012,0.078,scales.b);
+      float gold = (1.0-smoothstep(0.136,0.219,-hue))*(0.125+0.875*top)*bars;
+      vec3 pearl = vec3(y)+mix(vec3(-0.006,0.002,0.011),vec3(0.136,0.018,-0.368),gold);
+      result = mix(result,pearl,silver*power);
+      // Only preserve violet where the camera actually recorded red and
+      // blue together. A red-starved blue shadow is not a violet mark.
+      float violet = smoothstep(0.053,0.174,near.r-near.g)
+                    *smoothstep(0.046,0.155,near.b-near.g);
+      result = mix(result,max(result,vec3(p.r,result.g,p.b)),power*violet);
+      return vec4(clamp(result,0.0,1.0),base.a);
     }
     """)
   func filter(_ source: CIImage, _ g: Grade, _ split: Double = 0) -> CIImage {
@@ -553,7 +663,21 @@ final class Engine: @unchecked Sendable {
         g.detail, g.exposure, split,
         rect.width, (g.light ?? .clear).vector, g.light?.blue ?? -1, g.light?.poolOfLight ?? 0,
       ])!
-    guard let look = g.reefLook, let light = g.light, let blue = light.blue else { return base }
+    guard let light = g.light, let blue = light.blue else { return base }
+    let area = cl.applyingGaussianBlur(sigma: scale * 15).cropped(to: rect)
+    func finish(_ layer: CIImage) -> CIImage {
+      guard let animals = g.faunaPower, animals > 0,
+        let seeds = Self.warmScales?.apply(extent: rect, arguments: [avg, west, east]) else { return layer }
+      let scales = seeds.clampedToExtent().applyingGaussianBlur(sigma: scale * 7).cropped(to: rect)
+      let surroundings = area.clampedToExtent()
+      let above = surroundings.transformed(by: CGAffineTransform(translationX: 0, y: -scale * 9))
+      let below = surroundings.transformed(by: CGAffineTransform(translationX: 0, y: scale * 9))
+      let power = min(1, animals) * g.amount * (1 - light.poolOfLight) * (1 - light.dim)
+      return Self.pigment?.apply(extent: rect, arguments: [
+        layer, img, avg, wide, area, scales, above, below, power, blue, light.green, split, rect.width,
+      ]) ?? layer
+    }
+    guard let look = g.reefLook else { return finish(base) }
     // The existing montage slider starts at 40%, matching the full video.
     let level = min(1, max(0, g.reefPower ?? 0.40))
     let strength = level <= 0.40 ? level / 0.40 : 1 + (level - 0.40) * 0.65
@@ -562,15 +686,22 @@ final class Engine: @unchecked Sendable {
     // in clear shallow water. Suppress them in strong green ambient light.
     let power = strengthInLight * min(1, blue / 0.13)
     let measuredPower = look == .reefVivid ? strengthInLight * (1 - light.green) : 0
-    guard power > 0 || measuredPower > 0 else { return base }
+    guard power > 0 || measuredPower > 0 else { return finish(base) }
     let region = (measuredPower > 0 ? regions(img, blue: blue) : nil)
       ?? CIImage(color: .black).cropped(to: rect)
     guard let samples = Self.reefSupport?.apply(
       extent: rect, arguments: [region, avg, west, east, north, south, 0.0])
-    else { return base }
-    let area = cl.applyingGaussianBlur(sigma: scale * 15).cropped(to: rect)
+    else { return finish(base) }
     let field = samples.clampedToExtent().applyingGaussianBlur(sigma: scale * 7).cropped(to: rect)
     let coral = coralMask(look == .reefVivid ? g.corals : nil, rect)
+    let coverage: CIImage
+    if look == .reefVivid, power > 0,
+      let local = Self.coverage?.apply(extent: rect, arguments: [field])
+    {
+      coverage = local.clampedToExtent().applyingGaussianBlur(sigma: scale * 19).cropped(to: rect)
+    } else {
+      coverage = CIImage(color: .black).cropped(to: rect)
+    }
     let peaks, broad: CIImage
     if look == .reefVivid, let c = g.corals, !c.isEmpty,
       let relief = Self.reefSupport?.apply(extent: rect, arguments: [coral, avg, west, east, north, south, 1.0])
@@ -581,10 +712,11 @@ final class Engine: @unchecked Sendable {
       peaks = field
       broad = field
     }
-    return Self.reefKernel?.apply(extent: rect, arguments: [
+    let reef = Self.reefKernel?.apply(extent: rect, arguments: [
       base, avg, wide, field, area, region, coral, power, measuredPower,
-      look == .reefVivid ? 1.0 : 0.0, split, rect.width, peaks, broad,
+      look == .reefVivid ? 1.0 : 0.0, split, rect.width, peaks, broad, coverage,
     ]) ?? base
+    return finish(reef)
   }
   func composition(
     _ asset: AVAsset,

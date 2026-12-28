@@ -11,6 +11,7 @@ struct Proof: Decodable {
   let grades: [Grade]
   let zones: ZoneGuide?
   let stamp: String?
+  let magnify: Bool?
 
   static func render(in folder: URL) throws {
     let data = FileHandle.standardInput.readDataToEndOfFile()
@@ -32,7 +33,8 @@ struct Proof: Decodable {
     let layer = zones.flatMap { ZoneTrack(asset, start, span, first, $0) }
     let generator = AVAssetImageGenerator(asset: asset)
     generator.appliesPreferredTrackTransform = true
-    generator.maximumSize = CGSize(width: 480, height: 480)
+    let side = magnify == true && times.count == 1 ? 1920 : 480
+    generator.maximumSize = CGSize(width: side, height: side)
     generator.requestedTimeToleranceBefore = CMTime(value: 1, timescale: 30)
     generator.requestedTimeToleranceAfter = generator.requestedTimeToleranceBefore
     for (j, t) in times.enumerated() {

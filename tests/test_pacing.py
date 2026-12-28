@@ -15,7 +15,8 @@ from boards import Session
 from colorist import verify_label
 from discovery import validated_events, Window
 from finishing import edges, review_offsets
-from pacing import motion_run
+from pacing import motion_run, school_run
+from subjects import Detail
 from omlx_session import MODEL, local_server, complete
 from pipeline import direction, prune_unconfirmed, story
 from survey import Probe
@@ -196,6 +197,41 @@ class RhythmTests(unittest.TestCase):
                 self.assertEqual(offsets[0], 0)
                 self.assertEqual(offsets[-1], n-1)
                 self.assertAlmostEqual(offsets[-2], n-1-fade/2, delta=.51)
+
+    def test_steady_selection_keeps_a_later_confirmed_detail_of_the_school(self):
+        marks = self.stats[0]['_points']
+        for p in marks:
+            if 5 <= p.at <= 9:
+                p.detail = Detail('warm',.84,.42,.51)
+                if 7.5 <= p.at < 8.5:
+                    p.movement = .51
+        self.samples = {k:(0,t,self.samples[k][2]) for k,t in enumerate([5.,8.5],1)}
+        school = dict(subject='Стая рыб',focus='school',event='school',score=90,confidence=94,
+                      box=[15,20,80,85])
+        self.events = {1:school,2:dict(school,_pattern='warm',_supported=True,score=63)}
+        self.assertEqual(school_run(1,self.events,self.samples,marks),(5.,8.5))
+        plan = self.make([dict(id=1,seconds=3)],lead=1)
+        shot, = plan['shots']
+        self.assertLess(shot['start'],5.)
+        self.assertGreater(shot['start']+shot['span'],8.8)
+        self.assertEqual(plan['ending'],'cut')
+        self.assertNotIn('protected',shot)
+        for lead in [1,2]:
+            take, = self.make([1,2],lead=lead)['shots']
+            self.assertTrue(take['lead'])
+            self.assertEqual(take['center'],self.samples[lead][1])
+            self.assertGreater(take['start']+take['span'],8.8)
+            self.assertLess(take['start']+take['span'],10.6)
+            self.assertLess(take['start'],5.)
+        self.events[2]['_pattern'] = 'bars'
+        self.assertIsNone(school_run(1,self.events,self.samples,marks))
+        self.events[2]['_pattern'] = 'warm'
+        marks[25].cut = True
+        self.assertIsNone(school_run(1,self.events,self.samples,marks))
+        marks[25].cut = False
+        for p in marks:
+            p.movement = .51
+        self.assertIsNone(school_run(1,self.events,self.samples,marks))
 
     def test_early_anchor_preserves_whole_pass_without_fading_over_it(self):
         points = [Probe(i/4,COLOR,activity=.85 if 4 <= i <= 37 else 0.) for i in range(40)]

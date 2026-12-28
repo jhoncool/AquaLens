@@ -200,8 +200,12 @@ def review_actions(shots, stats, fingerprints):
 
 def soften_grade(grade):
     """Смягчая контраст, не возвращаем синий оттенок исходника."""
-    blue = grade.get('light', {}).get('blue', 0.)
-    if blue >= .12 and grade['amount'] > .75:
+    light = grade.get('light', {})
+    # Near the reef G and B may be almost equal while the red channel
+    # is still missing. The measured base then needs nearly full recovery.
+    lost_red = ('blue' in light and grade['amount'] >= .9
+                and light.get('dim',0.) < .25 and light.get('spot',0.) < .45)
+    if lost_red or (light.get('blue', 0.) >= .12 and grade['amount'] > .75):
         grade['contrast'] *= .83
         grade['detail'] *= .8
         grade['amount'] *= .97

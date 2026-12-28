@@ -79,6 +79,8 @@ class Session:
         prompt = compact(dict(data, authorBrief=self.options['prompt'][:1000]))
         pictures = list(sheets)
         transport = {'direct': True} if self.direct else {}
+        if name in ('scout', 'detail'):
+            transport['list_field'] = 'events'
         self.calls += 1
         try:
             return ask(text, prompt, pictures, validate, timeout=480, **transport)
