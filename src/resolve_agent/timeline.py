@@ -79,7 +79,8 @@ def assemble(folder, version):
             key = 'A'
         rows.append('{%d,"%s",%.5f,%.5f,%.5f,%.5f,%.5f,%.5f,%.5f,%.5f}' %
                     (row['frames'],key,*(mix or [0,0,1]),*row['cdl']))
-    script = Path(__file__).with_name('assemble.lua').read_text()
+    script = '\n'.join(Path(__file__).with_name(file).read_text()
+                       for file in ('mixer.lua','assemble.lua'))
     return execute(prelude(folder,spec,version)+'local cuts={'+','.join(rows)+'}\n'+script, 280)
 
 

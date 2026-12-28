@@ -17,7 +17,7 @@ from .review import LUMA, choose, verify_export
 
 
 def fusion(rgb, coefficients):
-    """Full mixer, corrected selective colour and straight alpha. See assemble.lua."""
+    """Full mixer, corrected selective colour and straight alpha. See mixer.lua."""
     anchor, black, scale = coefficients
     r, g, b = np.moveaxis(rgb,-1,0)
     x = b-g-anchor
