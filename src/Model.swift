@@ -8,6 +8,13 @@ enum AutoEdition {
   static let enabled = Bundle.main.object(forInfoDictionaryKey: "AquaLensAutopilot") as? Bool == true
   static let batch = enabled && CommandLine.arguments.dropFirst().first == "--batch"
 
+  // The default may reuse a background console but must not open Resolve or
+  // restore its console. In batch mode only the caller can opt into a launch.
+  static func canLaunchResolve(arguments: [String], saved: Bool) -> Bool {
+    guard !arguments.contains("--quiet") else { return false }
+    return arguments.first == "--batch" ? arguments.contains("--launch-resolve") : saved
+  }
+
   static func destination() throws -> URL {
     let manager = FileManager.default
     let parent: URL
@@ -96,8 +103,10 @@ enum ColorLook: String, CaseIterable {
       }
     }
   }
-  @Published var launchResolve = AutoEdition.enabled && !CommandLine.arguments.contains("--quiet")
-    && (UserDefaults.standard.object(forKey: "launchResolve") as? Bool ?? true) {
+  @Published var launchResolve = AutoEdition.enabled && AutoEdition.canLaunchResolve(
+    arguments: Array(CommandLine.arguments.dropFirst()),
+    saved: UserDefaults.standard.bool(forKey: "launchResolve")
+  ) {
     didSet {
       if AutoEdition.enabled && !AutoEdition.batch {
         UserDefaults.standard.set(launchResolve, forKey: "launchResolve")

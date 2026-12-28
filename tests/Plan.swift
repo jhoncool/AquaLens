@@ -11,6 +11,12 @@ import Foundation
     for file in files { try Data([1, 2, 3]).write(to: file) }
     // Импорт из Finder и из диалога всегда остаётся на главном экране.
     let picker = Studio()
+    precondition(!AutoEdition.canLaunchResolve(arguments: [], saved: false))
+    precondition(AutoEdition.canLaunchResolve(arguments: [], saved: true))
+    precondition(!AutoEdition.canLaunchResolve(arguments: ["--batch"], saved: true))
+    precondition(AutoEdition.canLaunchResolve(arguments: ["--batch", "--launch-resolve"], saved: false))
+    precondition(!AutoEdition.canLaunchResolve(
+      arguments: ["--batch", "--launch-resolve", "--quiet"], saved: true))
     precondition(picker.agent == .qwen && picker.colorLook == .reefVivid && !picker.limitAgent)
     picker.openFiles([])
     picker.openFiles([files[0]])

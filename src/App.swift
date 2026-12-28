@@ -106,7 +106,7 @@ struct Home: View {
         if AutoEdition.enabled {
           Toggle("Автомонтаж при добавлении", isOn: $s.autoImport).disabled(s.agent != .qwen)
           Toggle("Разрешить запуск Resolve", isOn: $s.launchResolve)
-            .help("При запуске Resolve может ненадолго выйти вперёд. Если выключить, используется только готовое фоновое подключение.")
+            .help("Запуск Resolve или подключение консоли может на мгновение вывести редактор вперёд. Выключи для работы только через готовое фоновое соединение. Если связи нет, AquaLens закончит монтаж локально.")
           Divider()
         }
         Picker("Агент", selection: Binding(get: { s.agent }, set: { s.chooseAgent($0) })) {

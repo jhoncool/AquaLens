@@ -67,6 +67,22 @@ def calibration(clip, estimate=mixer):
     return estimate(samples[:, :169])
 
 
+def proof_frames(frames, anchor):
+    """Keep the anchor and two distinct views spread over the shot."""
+    if frames <= 3:
+        return list(range(frames))
+    anchor = min(frames - 1, max(0, anchor))
+    early, middle, late = round(.16 * frames), frames // 2, round(.82 * frames)
+    # A fish may appear only near a cut. In that case replace the nearby
+    # sample with the midpoint instead of counting the same view twice.
+    gap = max(1, round(.14 * frames))
+    if anchor - early < gap:
+        return [anchor, middle, late]
+    if late - anchor < gap:
+        return [early, middle, anchor]
+    return [early, anchor, late]
+
+
 def detail_focus(clip, frames):
     """Use the actual proof frame after trimming, scaling and date removal."""
     if cv2 is None:
@@ -137,8 +153,7 @@ def prepare(folder, inputs, shots, settings, trim, *, label="Resolve"):
         mix = calibration(paths['raw']) if not shot.moment.photo else None
         cdl = calibration(paths['base'], balance)
         anchor = round((shot.moment.center-shot.start)*FPS)
-        times = sorted({min(shot.frames-1, max(0, t)) for t in
-                        [round(.16*shot.frames), anchor, round(.82*shot.frames)]})
+        times = proof_frames(shot.frames, anchor)
         clip = dict(frames=shot.frames, mix=mix, cdl=cdl, samples=times)
         if camera:
             clip['zoom'] = camera['zoom']

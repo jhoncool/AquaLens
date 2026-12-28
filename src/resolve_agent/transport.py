@@ -145,9 +145,11 @@ def screen_locked():
 def connect(start=False):
     if screen_locked():
         raise RuntimeError('Mac is locked')
+    if not ax.available():
+        raise RuntimeError('Accessibility permission unavailable')
     if ready():
         return 'warm'
-    if not start or not ax.available():
+    if not start:
         raise RuntimeError('No ready background console')
     current = console._resolve_pid()
     prior = console._frontmost()

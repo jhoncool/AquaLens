@@ -13,7 +13,7 @@ from unittest.mock import patch
 import numpy as np
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]/'src'))
-from resolve_agent import finish, media, motion, offline, review
+from resolve_agent import finish, media, motion, offline, report, review
 from analyze import decode_reply
 from discovery import Window, validated_events, review_details
 from encounters import encounter_score, priorities
@@ -215,6 +215,26 @@ class StabilizationTests(unittest.TestCase):
         self.assertIsNone(motion.estimate({},SimpleNamespace(moment=SimpleNamespace(photo=True)),False))
 
 
+class ProofFrames(unittest.TestCase):
+    def test_near_duplicates_leave_room_for_a_distinct_view(self):
+        self.assertEqual(media.proof_frames(180, 147), [29, 90, 147])
+        self.assertEqual(media.proof_frames(120, 19), [19, 60, 98])
+        self.assertEqual(media.proof_frames(165, 142), [26, 82, 142])
+        self.assertEqual(media.proof_frames(150, 72), [24, 72, 123])
+
+    def test_every_supported_length_retains_the_anchor_and_covers_the_cut(self):
+        for n in range(1, 451):
+            for anchor in (-4, 0, round(.16*n), n//2, round(.82*n), n-1, n+4):
+                selected = media.proof_frames(n, anchor)
+                self.assertEqual(len(selected), min(n, 3))
+                self.assertEqual(selected, sorted(set(selected)))
+                self.assertTrue(0 <= selected[0] <= selected[-1] < n)
+                self.assertIn(max(0, min(n-1, anchor)), selected)
+                self.assertLess(selected[0], n-n//2)
+                for a, b in zip(selected, selected[1:]):
+                    self.assertGreaterEqual(b-a, max(1, round(.14*n)))
+
+
 class MixerTests(unittest.TestCase):
     def test_no_reconstruction_for_complete_or_green_signals(self):
         for color in [(80,115,144),(0,124,68),(5,5,5)]:
@@ -364,6 +384,22 @@ class FallbackTests(unittest.TestCase):
         runtime.start()
         self.addCleanup(runtime.stop)
 
+    def test_report_tracks_the_final_engine_without_revealing_console_text(self):
+        info = dict(engine='AquaLens', mixer='local', project='AquaLens',
+                    fallback='No foreground fallback in AquaLens')
+        msg = report.summary(info, ['A','C','A'])
+        self.assertIn('в фоне', msg)
+        self.assertIn('Основа × 2', msg)
+        self.assertIn('Слой × 1', msg)
+        self.assertNotIn('Контраст', msg)
+        info['fallback'] = '<script>/private/path</script>'
+        self.assertNotIn('/private', report.summary(info, ['A']))
+        del info['fallback']
+        self.assertNotIn('недоступен', report.summary(info, ['A']))
+        msg = report.summary(dict(engine='Resolve'), ['E'])
+        self.assertIn('DaVinci Resolve', msg)
+        self.assertIn('Контраст × 1', msg)
+
     def test_applies_local_mix_without_accessible_console(self):
         def choose(folder,job,movie,codec):
             movie.write_bytes(b'ok')
@@ -423,7 +459,7 @@ class FallbackTests(unittest.TestCase):
         (runtime/'bin').mkdir(parents=True)
         (runtime/'bin/python').touch()
         with patch.object(finish,'RUNTIME',runtime), finish.workspace():
-            with self.assertRaises(BlockingIOError), finish.workspace():
+            with self.assertRaisesRegex(BlockingIOError, 'already using Resolve'), finish.workspace():
                 self.fail('concurrent access')
 
 

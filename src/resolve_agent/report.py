@@ -20,6 +20,33 @@ REASONS = dict(exposure='Слишком сильно меняется яркос
                cast='Слишком много синего или окрашиваются светлые детали.',
                flat='Теряется контраст.', similar='Разница с основой слишком мала.')
 
+# Do not expose exception text, user paths or output from a helper in the page.
+LOCAL_REASONS = {
+    'AquaLens is already using Resolve': 'Другой монтаж AquaLens уже использовал Resolve.',
+    'Mac is locked': 'Экран Mac был заблокирован.',
+    'Accessibility permission unavailable': 'Для управления Resolve не было разрешения macOS «Универсальный доступ».',
+    'Resolve is in use': 'Во время подключения Resolve был на переднем плане.',
+    'A different project is open': 'В Resolve был открыт другой проект.',
+    'No ready background console': 'Готового фонового подключения к Resolve не было.',
+    'No foreground fallback in AquaLens': 'Не удалось продолжить работу с Resolve в фоне.',
+    'Resolve console not available': 'Связь с консолью Resolve прервалась.',
+    'Resolve MCP is not installed': 'Подключение по MCP не установлено.',
+}
+
+
+def summary(info, choices):
+    """Show the actual route and the decisions, even after a partial Resolve run."""
+    description = ''
+    if info['engine'] == 'Resolve':
+        description = 'DaVinci Resolve собрал и экспортировал монтажную линию.'
+    elif info.get('mixer') == 'local':
+        fallback = info.get('fallback')
+        why = LOCAL_REASONS.get(fallback, 'Resolve был недоступен.') if fallback else ''
+        description = (why + ' AquaLens сравнил варианты и собрал фильм на этом Mac.').strip()
+    counts = ' &nbsp; · &nbsp; '.join(f'{TITLES[k]} × {choices.count(k)}'
+                                      for k in 'ABCE' if k in choices)
+    return (f'<p>{description}</p>' if description else '') + f'<p class="brand">{counts}</p>'
+
 STYLE = """
 :root {color-scheme:dark;--mint:#80dfcf;--quiet:#b8cdd3;--line:#304953}
 * {box-sizing:border-box}
@@ -140,6 +167,7 @@ def write(folder, job, info, verdict, directory):
 <div class="line"><div class="brand">AquaLens Auto &nbsp; / &nbsp; {engine}</div>
 <a href="AquaLens.mp4">Открыть фильм · {seconds} с ↗</a></div>
 <h1>Как выбран цвет</h1>
+{summary(info, verdict['choices'])}
 <p>Сначала показан выбор агента. Переключайте обработку, чтобы сравнить один и тот же момент.
 Под кадром указаны причины автоматического отсева. Комментарий модели — её визуальная оценка.
 Показаны уменьшенные пробы до кодирования. Фильм остаётся без изменений.</p></header>"""

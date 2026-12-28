@@ -54,6 +54,16 @@ class ConsoleTests(unittest.TestCase):
         self.desktop._activate.assert_not_called()
         self.desktop.exec_lua.assert_not_called()
 
+    def test_no_accessibility_permission_does_not_prompt_or_open_resolve(self):
+        with patch.object(transport.ax,'available',return_value=False), \
+             patch.object(transport.subprocess,'run') as launch:
+            for start in (True,False):
+                with self.assertRaisesRegex(RuntimeError, 'Accessibility permission'):
+                    transport.connect(start)
+            launch.assert_not_called()
+        self.desktop._activate.assert_not_called()
+        self.desktop._quiet.open_window.assert_not_called()
+
     def test_no_touching_another_project_modal_minimised_or_nonempty_console(self):
         for node,key,value in [(self.windows[0],'AXTitle','Someone else'),
                                (self.windows[0],'AXModal',True),

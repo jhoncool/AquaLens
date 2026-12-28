@@ -81,6 +81,7 @@ def check(bundle):
         assert result['verification']['maxFrameMeanRGB8'] < 9
         assert result['report'] is True
         html = (folder/'AquaLens-Color.html').read_text()
+        assert 'на этом Mac' in html and 'Слой × 1' in html
         assert 'Стая &amp; &lt;script&gt;тест&lt;/script&gt;' in html and '<script>' not in html
         assert 'Слишком много синего' in html and 'Сдвиг в воде.mp4' in html
         assert 'id="s0-C" checked' in html and 'AquaLens.mp4#t=0.000' in html

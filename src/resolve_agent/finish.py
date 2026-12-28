@@ -33,7 +33,10 @@ def workspace():
     if not (RUNTIME/'bin/python').is_file():
         raise RuntimeError('Resolve MCP is not installed')
     with (RUNTIME/'aqualens.lock').open('a') as f:
-        fcntl.flock(f, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        try:
+            fcntl.flock(f, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except BlockingIOError as error:
+            raise BlockingIOError('AquaLens is already using Resolve') from error
         yield
 
 
