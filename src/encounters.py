@@ -21,7 +21,7 @@ def film_limits(options, sources, wanted=None):
     # и число файлов, и сколько из них содержат уверенно распознанные встречи.
     different = sources if wanted is None else len(wanted)
     seconds = min(seconds, max(45, 5*different))
-    count = min(MAX_SCENES, max(8, math.ceil(.8*sources)+2), max(1, seconds//3))
+    count = min(MAX_SCENES, max(8, different, math.ceil(.8*sources)+2), max(1, seconds//3))
     return seconds, count
 
 
@@ -79,7 +79,7 @@ def similar(a, b):
 
 def priorities(samples, events, stats, options):
     """Лучший уверенный план из каждого источника до заполнения повторами."""
-    if options.get('prompt', '').strip() or len(stats) < 2:
+    if options.get('prompt', '').strip():
         return []
     ranked = []
     for key, (src, at, _) in samples.items():
@@ -95,7 +95,8 @@ def priorities(samples, events, stats, options):
     # Достоверный повтор учитываем только при наличии исходного наблюдения.
     selected, seen, previews = [], set(), []
     repeats = set()
-    cap = min(max(8, math.ceil(.7*len(stats))), int(options['seconds'])//4, MAX_SCENES)
+    cap = min(max(8, math.ceil(.7*len(stats)), len(samples)//2 if len(stats) == 1 else 0),
+              int(options['seconds'])//4, MAX_SCENES)
     if cap < 2:
         return []
     for unconfirmed, _, key in sorted(ranked, key=lambda row: (row[0], -row[1], row[2])):
@@ -118,6 +119,32 @@ def priorities(samples, events, stats, options):
         previews.append(preview)
         if len(selected) >= cap:
             break
+    # У одной длинной записи могут быть и завязка, и несколько независимых
+    # встреч. В подборке сначала даём место разным файлам. Добавочные опоры
+    # требуют смены действия или крупности, а не только сдвига камеры.
+    for unconfirmed, _, key in sorted(ranked, key=lambda row: -row[1]):
+        if len(selected) >= cap:
+            break
+        if unconfirmed or key in selected:
+            continue
+        src, at, _ = samples[key]
+        same = [k for k in selected if samples[k][0] == src]
+        if not same or (len(stats) > 1 and len(same) >= 2):
+            continue
+        ev = events[key]
+        if ev['confidence'] < 78 or ev['score'] < 75:
+            continue
+        if any(abs(at-samples[k][1]) < 5 or
+               (ev['event'], ev.get('focus')) == (events[k]['event'], events[k].get('focus'))
+               for k in same):
+            continue
+        family = repeat_family(events, key)
+        preview = view_signature(samples[key], ev, True)
+        if family & repeats or any(similar(preview, old) for old in previews):
+            continue
+        selected.append(key)
+        repeats.update(family)
+        previews.append(preview)
     return selected if len(selected) > 1 else []
 
 
@@ -126,13 +153,13 @@ def fallback_cut(key, event):
     rect = event.get('box', [])
     if focus in ('single', 'school') and not box(rect):
         focus = 'water'
-    return dict(id=key, title=event['subject'], kind='video', seconds=5,
+    return dict(id=key, title=event['subject'], kind='video',
                 focus=focus, box=rect, reef=[])
 
 
 def balance(rows, samples, events, wanted, lead, count, automatic=True):
     """Оставляем авторский порядок. Восстанавливаем пропущенные встречи до расчёта времени."""
-    if not automatic or (not wanted and len(samples) <= 16):
+    if not automatic:
         return rows
     if type(lead) != int or lead not in samples:
         lead = None
@@ -178,33 +205,22 @@ def balance(rows, samples, events, wanted, lead, count, automatic=True):
         return (k == lead, k in protected, e['score']+.25*e['confidence'])
 
     keep, uses, selected = set(), {}, []
+    diverse = len({source(k) for k in wanted}) >= 3
     for row in sorted(rows, key=priority, reverse=True):
         k = row['id']
-        src = source(k)
+        src, at, _ = samples[k]
         if len(keep) >= count:
             break
-        if len(wanted) >= 3 and uses.get(src, 0) >= 2 and k not in protected:
+        if diverse and uses.get(src, 0) >= 2 and k not in protected:
             continue
-        if len(samples) > 16:
-            family = repeat_family(events, k)
-            preview = view_signature(samples[k], events[k], True)
-            # Для разных файлов сохраняем лучший ракурс подтверждённого повтора.
-            # Соседние части одного дубля ещё можно собрать непрерывно.
-            if k not in protected and any(src != prev and (family & group or similar(preview, old))
-                                          for prev, group, old in selected):
-                continue
-            selected.append((src, family, preview))
+        if wanted and k not in protected and events[k]['confidence'] < 45:
+            continue
+        family = repeat_family(events, k)
+        view = view_signature(samples[k], events[k], True)
+        if any((src == other and abs(at-t) < 2.) or family & links or similar(view, image)
+               for other, t, links, image in selected):
+            continue
+        selected.append((src, at, family, view))
         uses[src] = uses.get(src, 0) + 1
         keep.add(k)
-    rows = [r for r in rows if r['id'] in keep]
-    if len(wanted) >= 3:
-        for src in uses:
-            group = [r for r in rows if source(r['id']) == src]
-            # Не растягиваем короткие планы. Ограничиваем только повторяющуюся линию.
-            other = sum(min(9., r['seconds']) for r in rows if source(r['id']) != src)
-            cap = min(14., max(6., .72*other))
-            total = sum(min(15., r['seconds']) for r in group)
-            if total > cap:
-                for row in group:
-                    row['seconds'] = max(2., min(15., row['seconds'])*cap/total)
-    return rows
+    return [r for r in rows if r['id'] in keep]

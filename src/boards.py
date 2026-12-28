@@ -51,7 +51,8 @@ PROMPTS = ['scout', 'story', 'colorist', 'editor', 'critic']
 
 class Session:
     """Каждая роль получает собственное задание и ограниченный набор изображений."""
-    def __init__(self, options):
+    def __init__(self, options, direct=False):
+        self.direct = direct
         self.options = options
         self.steps = []
         self.current = 0
@@ -77,15 +78,16 @@ class Session:
             text += '\n' + (Path(__file__).parent/'underwater-grade'/'palette.md').read_text()
         prompt = compact(dict(data, authorBrief=self.options['prompt'][:1000]))
         pictures = list(sheets)
+        transport = {'direct': True} if self.direct else {}
         self.calls += 1
         try:
-            return ask(text, prompt, pictures, validate, timeout=480)
+            return ask(text, prompt, pictures, validate, timeout=480, **transport)
         except ValueError:
             # Повторяем только некорректный ответ. Не перехватываем отмену и тайм-аут.
             self.progress('Уточнение ответа')
             self.calls += 1
             return ask(text + "\nReturn only valid JSON matching the requested schema and IDs.",
-                       prompt, pictures, validate, timeout=480)
+                       prompt, pictures, validate, timeout=480, **transport)
 
     def review(self, data, sheets, validate, first, last, total, *, subdivide=None, coverage=None):
         """В длинном автоматическом фильме сбой одной группы не отменяет остальные."""

@@ -12,6 +12,7 @@ import tempfile
 from PIL import Image
 
 import astra
+import omlx_session
 from survey import grade_for_interval, survey
 
 
@@ -80,7 +81,7 @@ def parse_grade(d):
                 reason=str(d.get('reason', ''))[:180], **{k: d[k]/100 for k in bounds})
 
 
-def ask(skill, prompt, sheets, parse, timeout=180):
+def ask(skill, prompt, sheets, parse, timeout=180, direct=False):
     """Маршрут задаёт только приложение, никогда не план или ответ модели."""
     agent = os.environ.get("AQUALENS_AGENT", "qwen")
     if agent not in ("qwen", astra.MODEL):
@@ -93,6 +94,13 @@ def ask(skill, prompt, sheets, parse, timeout=180):
             images.append(image)
         if agent == astra.MODEL:
             out = astra.complete(Path(folder), images, skill, prompt, timeout)
+        elif direct:
+            try:
+                out = omlx_session.complete(skill, prompt, images, timeout, root)
+            except TimeoutError:
+                raise
+            except (OSError, omlx_session.HTTPException, RuntimeError, KeyError, IndexError, TypeError) as error:
+                raise LocalReplyError("Локальный oMLX не смог завершить анализ") from error
         else:
             out = local_reply(skill, prompt, ['@'+str(path) for path in images], timeout)
     return decode_reply(out, parse)

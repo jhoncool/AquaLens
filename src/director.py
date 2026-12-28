@@ -19,14 +19,16 @@ from survey import grade_for_interval, risk, steady_window, survey
 from reel import FPS, Moment, Shot, areas, box, render, report
 from proofs import export_grade, zones_for
 from encounters import MAX_SCENES, film_limits
+from pacing import boundaries
 
 
-def audio_level(item):
+def audio_level(item, start=None, span=4):
     if not item["audio"]:
         return None
     # Короткая проба нужна только для оценки тишины. Аудио в модель не передаётся.
     data = sp.run([root/"video/bin/ffmpeg", "-nostdin", "-v", "error", "-ss",
-                   str(max(0, item["duration"]/2 - 2)), "-i", item["path"], "-t", "4",
+                   str(max(0, item["duration"]/2 - 2) if start is None else start),
+                   "-i", item["path"], "-t", str(span),
                    "-vn", "-ac", "1", "-ar", "8000", "-f", "s16le", "-"],
                   capture_output=True, timeout=25).stdout
     if not data:
@@ -102,7 +104,7 @@ def request_plan(inputs, options):
     skill = (here/"underwater-grade/director.md").read_text()
     prompt = ("Source metadata. dB is an estimate, null means no audio. "
               + json.dumps(public, ensure_ascii=False)
-              + ("\nCalm pace. Allow 5–9 seconds per observation when possible. "
+              + ("\nCalm pace. Vary timing by action and scale. "
                  "Give the main subject time on screen. Avoid rapid movement in quick intervals."
                  if calm else "\nChoose a natural pace for the story.")
               + f"\nMaximum length {seconds} seconds, at most {max_cuts} cuts. A shorter reel is fine. "
@@ -114,7 +116,8 @@ def request_plan(inputs, options):
     reply = ask(skill, prompt, contact_sheets(samples),
                 lambda d: d if isinstance(d.get("cuts"), list) and d["cuts"] else None,
                 timeout=420)
-    return assemble(inputs, samples, seconds, reply, stats, calm=calm, max_cuts=max_cuts)
+    return assemble(inputs, samples, seconds, reply, stats, calm=calm, max_cuts=max_cuts,
+                    automatic=not options['prompt'].strip())
 
 
 def color(values):
@@ -214,7 +217,8 @@ def fit_frames(rows, budget):
         assigned = upto
 
 
-def assemble(inputs, samples, limit, reply, stats=None, calm=True, max_cuts=MAX_SCENES):
+def assemble(inputs, samples, limit, reply, stats=None, calm=True, max_cuts=MAX_SCENES,
+             automatic=False):
     """Модель выбирает порядок и акценты, код ограничивает время и проверяет пересечения."""
     rows = []
     seen = set()
@@ -229,7 +233,7 @@ def assemble(inputs, samples, limit, reply, stats=None, calm=True, max_cuts=MAX_
             continue
         source, center, image = samples[key]
         duration = inputs[source]["duration"]
-        photo = item.get("kind") == "photo"
+        photo = not automatic and item.get("kind") == "photo"
         hints = areas(item)
         focus = hints["focus"]
         frames = round(max(1 if photo else 2, min(5 if photo else 15, length))*FPS)
@@ -241,7 +245,10 @@ def assemble(inputs, samples, limit, reply, stats=None, calm=True, max_cuts=MAX_
         seen.add(key)
         title = {"single": "Главный объект", "school": "Стая",
                  "reef": "Деталь рифа", "water": "Общий план"}[focus]
+        anchor = item.get('anchor') if automatic else None
         rows.append(dict(source=source, center=center, photo=photo, frames=frames,
+                         anchor=anchor if type(anchor) in (float, int) and 0 < anchor < 1 else .5,
+                         action=automatic and item.get('action') is True,
                          grade=grade, **hints,
                          title=caption(item.get("title"), title, 60), thumbnail=preview(image)))
         if len(rows) >= min(max_cuts, MAX_SCENES):
@@ -250,6 +257,25 @@ def assemble(inputs, samples, limit, reply, stats=None, calm=True, max_cuts=MAX_
         raise ValueError("Агент не выбрал пригодные кадры")
     # Бюджет в кадрах. Сначала выделяем время финалу, сохраняя порядок остальных сцен.
     budget = max(5, min(180, int(limit))) * FPS
+    # Заранее делим доступное время между соседними опорами одного файла.
+    # Длинный финал больше не может поглотить соседнее действие.
+    if automatic:
+        for r in rows:
+            src, at = r['source'], r['center']
+            points = stats[src].get('_points', []) if stats else []
+            low, high = boundaries(points, at, inputs[src]['duration'], FPS)
+            for other in rows:
+                if other['source'] != src:
+                    continue
+                t = other['center']
+                if t < at:
+                    low = max(low, (t+at)/2)
+                elif t > at:
+                    high = min(high, (t+at)/2)
+            r['bounds'] = low, high
+            r['frames'] = min(r['frames'], int((high-low)*FPS + 1e-6))
+        usable = [r for r in rows if r['frames'] >= 1.5*FPS]
+        rows = usable or [max(rows, key=lambda r: r['frames'])]
     fit_frames(rows, budget)
     chosen = []
     for r in [rows[-1]] + rows[:-1]:
@@ -257,7 +283,7 @@ def assemble(inputs, samples, limit, reply, stats=None, calm=True, max_cuts=MAX_
             break
         frames = min(r["frames"], budget)
         source, center = r["source"], r["center"]
-        low, high = 0., inputs[source]["duration"]
+        low, high = r.pop('bounds', (0., inputs[source]["duration"]))
         for old in chosen:
             if old["source"] != source:
                 continue
@@ -275,10 +301,12 @@ def assemble(inputs, samples, limit, reply, stats=None, calm=True, max_cuts=MAX_
         if frames < (FPS if r["photo"] else 1.5*FPS) and chosen:
             continue
         span = min(.15, high-low) if r["photo"] else frames/FPS
-        start = min(high-span, max(low, center - span*(0 if r["photo"] else .5)))
+        anchor = r.pop('anchor')
+        start = min(high-span, max(low, center - span*(0 if r["photo"] else anchor)))
         points = stats[source].get("_points") if stats else None
+        action = r.pop('action')
         if calm and points and not r["photo"]:
-            start, frames = steady_window(points, start, frames, center, low, high, FPS)
+            start, frames = steady_window(points, start, frames, center, low, high, FPS, action)
             span = frames / FPS
         r.update(start=max(0, start), span=span, frames=frames)
         chosen.append(r)

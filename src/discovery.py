@@ -61,6 +61,9 @@ def validated_events(reply, windows):
         events[key] = dict(subject=caption(row.get('subject'), 'Подводная сцена', 48),
                            event=kind, confidence=confidence, score=integer(row.get('score'), 1, 100, 50),
                            focus=focus, box=[round(v*100, 2) for v in rect])
+        phase = choice(row.get('phase'), ('entry', 'exit', 'middle'), None)
+        if phase and confidence >= 65 and temporal and kind != 'observation':
+            events[key]['phase'] = phase
         # Повтор относится к конкретному наблюдению на том же листе.
         duplicate = row.get('repeatOf')
         if type(duplicate) == int and duplicate in windows and duplicate != key:
@@ -202,7 +205,7 @@ def discover(inputs, session, trim=None):
         upto = max(w.source for w in windows.values()) + 1
         session.progress(f'Поиск событий · группа {batches} · запись {upto} из {len(inputs)}')
         found = inspect_windows(session, windows)
-        if trim is not None and len(inputs) > 1 and not session.options.get('prompt', '').strip():
+        if trim is not None and not session.options.get('prompt', '').strip():
             review_details(inputs, session, stats, windows, found, trim)
         # Режиссёр получает и лучший технический кандидат пропущенного файла.
         covered = {windows[k].source for k in found}

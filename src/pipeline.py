@@ -4,11 +4,14 @@ import os
 import signal
 import sys
 
-from analyze import LocalReplyError, stop_processing
+from analyze import LocalReplyError, root, stop_processing
+from omlx_session import local_server
 from boards import Session, array, integer
-from director import assemble, caption, contact_sheets
+from director import assemble, audio_level, caption, contact_sheets
 from discovery import discover, EVENTS
-from reel import box, report
+from reel import FPS, box, report
+from pacing import duration, pace, sequence
+from survey import risk
 from encounters import balance, fallback_cut, film_limits, priorities, rapid_window
 from colorist import overlaps, colorize
 from finishing import edit, critique
@@ -36,22 +39,32 @@ def subjects(cut, default):
 def direction(inputs, samples, events, stats, options, reply):
     """Интервалы рассчитывает тот же проверенный планировщик, что и в быстром режиме."""
     valid = {}
+    automatic = not options.get('prompt', '').strip()
     for row in array(reply.get('cuts')):
-        # На больших листах можно вернуть только ID, используя разметку исследователя.
-        if type(row) == int and row in samples and len(samples) > 16:
-            row = fallback_cut(row, events[row])
+        # Компактный ответ наследует только проверенные поля исследователя.
+        if type(row) == int and row in samples:
+            row = dict(id=row)
         if not isinstance(row, dict):
             continue
         key, seconds = row.get('id'), row.get('seconds')
-        if (type(key) == int and key in samples and key not in valid
-                and type(seconds) in (int, float) and 0 < seconds <= 1e6):
-            valid[key] = row
+        if type(key) != int or key not in samples or key in valid:
+            continue
+        if 'seconds' in row and not (type(seconds) in (int, float) and 0 < seconds <= 1e6):
+            continue
+        valid[key] = dict(fallback_cut(key, events[key]), **row)
+        if not automatic:
+            valid[key].setdefault('seconds', duration(events[key]))
     if not valid:
         return None
     wanted = priorities(samples, events, stats, options)
     limit, max_cuts = film_limits(options, len(inputs), wanted)
     rows = balance(list(valid.values()), samples, events, wanted, reply.get('lead'), max_cuts,
-                   automatic=not options.get('prompt', '').strip())
+                   automatic=automatic)
+    if automatic:
+        rows, lead = sequence(rows, samples, events, stats, reply.get('lead'),
+                              options.get('calm', True))
+        rows, runs = pace(rows, events, lead, samples, stats)
+        reply = dict(reply, lead=lead)
     if [r['id'] for r in rows] != list(valid):
         reply = dict(reply, summary='')
     cuts, actors, lookup = [], {}, {}
@@ -95,7 +108,8 @@ def direction(inputs, samples, events, stats, options, reply):
     grades = {str(i+1): [94, 22, 12, 74, 30, 0] for i in range(len(inputs))}
     try:
         plan = assemble(inputs, samples, limit, dict(reply, cuts=cuts, grades=grades),
-                        stats, calm=options.get('calm', True), max_cuts=max_cuts)
+                        stats, calm=options.get('calm', True), max_cuts=max_cuts,
+                        automatic=automatic)
     except ValueError:
         return None
     keys = []
@@ -113,6 +127,18 @@ def direction(inputs, samples, events, stats, options, reply):
     hero = plan['shots'][keys.index(lead)]
     hero['lead'] = True
     plan['hero'] = hero['actors'][0]['name'] if hero['actors'] else hero['subject']
+    if automatic:
+        last = plan['shots'][-1]
+        # Не затемняем уход героя или последний видимый кадр встречи.
+        for shot, key in zip(plan['shots'], keys):
+            if key in runs:
+                shot['_motion'] = runs[key]
+        finish = last.get('_motion', (0., last['center']))[1]
+        room = last['start'] + last['span'] - max(last['center'], finish)
+        plan['ending'] = 'cut' if room < 1.5 or events[keys[-1]].get('phase') == 'exit' else 'fade'
+        plan['sound'] = any(inputs[s['source']]['audio'] and
+                            stats[s['source']].get('dB') is not None and
+                            stats[s['source']]['dB'] > -60 for s in plan['shots'])
     return plan
 
 
@@ -123,12 +149,14 @@ def story(inputs, session, samples, events, stats):
         state = stats[src]
         points = state['_points']
         notes.append(dict(id=key, V=src+1, time=round(at, 2), duration=state['duration'],
+                          suggestedSeconds=duration(events[key]),
                           dB=state['dB'], rapid=rapid_window(points, at),
                           **{k:v for k, v in events[key].items() if not k.startswith('_')}))
     wanted = priorities(samples, events, stats, session.options)
     seconds, max_cuts = film_limits(session.options, len(inputs), wanted)
     data = dict(notes=notes, coverageIDs=wanted, maxSeconds=seconds, maxCuts=max_cuts,
-                compact=len(samples) > 16, preferSteady=session.options.get('calm', True))
+                compact=not session.options['prompt'].strip() or len(samples) > 16,
+                preferSteady=session.options.get('calm', True))
     session.progress('Выбор главной темы и порядка сцен')
     def choose(reply):
         return direction(inputs, samples, events, stats, session.options, reply)
@@ -150,9 +178,14 @@ def story(inputs, session, samples, events, stats):
             plan = session.consult(brief, contact_sheets(subset), choose_subset)
     except (LocalReplyError, ValueError):
         # Только автоматический обзор. Отмена, тайм-аут и пожелания автора не игнорируются.
-        if not wanted:
+        if session.options['prompt'].strip():
             raise
         keys = sorted(wanted, key=lambda k: samples[k][:2])
+        if not keys:
+            usable = [k for k, e in events.items() if e['confidence'] >= 65 and e['score'] >= 60]
+            if not usable:
+                raise
+            keys = [max(usable, key=lambda k: events[k]['score'])]
         lead = max(keys, key=lambda k: events[k]['score'])
         plan = choose(dict(lead=lead, ending='fade', sound=True,
                            cuts=[fallback_cut(k, events[k]) for k in keys]))
@@ -160,7 +193,10 @@ def story(inputs, session, samples, events, stats):
             raise
         session.warnings.append('Режиссёр не вернул план. Использованы встречи из отбора исследователя.')
     used = {s['source'] for s in plan['shots']}
-    detail = f'Главная тема — {plan["hero"]}. Сцен {len(plan["shots"])}, записей {len(used)} из {len(inputs)}.'
+    length = sum(s['frames'] for s in plan['shots'])/FPS
+    lead_source = next(s['source'] for s in plan['shots'] if s.get('lead'))
+    detail = (f'Ведущая сцена из записи № {lead_source+1}. Сцен {len(plan["shots"])}, '
+              f'записей {len(used)} из {len(inputs)}. До подрезки {length:.1f} с.')
     omitted = [str(i+1) for i in range(len(inputs)) if i not in used]
     if omitted:
         detail += ' В план не вошли записи № ' + ', '.join(omitted[:15])
@@ -169,20 +205,59 @@ def story(inputs, session, samples, events, stats):
     return plan
 
 
-def prepare(inputs, options, trim):
-    session = Session(options)
+def prune_unconfirmed(plan, candidates, session, stats):
+    """Отсев слабых перебивок после независимой проверки на крупном кадре."""
+    shots = plan['shots']
+    if session.options['prompt'].strip() or len(shots) < 3:
+        return
+    keep = []
+    for i, s in enumerate(shots):
+        if not (0 < i < len(shots)-1 and i in candidates and not s.get('lead')):
+            keep.append(s)
+            continue
+        if (not s['actors'] and s.get('confidence') == 0
+                and any(not other['actors'] and other['focus'] == 'reef'
+                        and other['confidence'] >= 70 for other in (shots[i-1], shots[i+1]))):
+            session.warnings.append(
+                f'Запись № {s["source"]+1}. Рядом с планом рифа пропущена неподтверждённая деталь.')
+            continue
+        if (session.options.get('calm', True) and s.get('event') in
+                (EVENTS['observation'], EVENTS['detail'], EVENTS['habitat'])):
+            # При опоре в конце записи спокойным может быть лишь последний
+            # миг. Проверяем весь выбранный отрезок, не только окрестность опоры.
+            window = [p for p in stats[s['source']]['_points']
+                      if s['start'] < p.at < s['start'] + s['span']]
+            if len(window) >= 5 and sum(risk(p) > .95 for p in window) >= .35*len(window):
+                session.warnings.append(
+                    f'Запись № {s["source"]+1}. Пропущен резкий фрагмент без подтверждённого героя.')
+                continue
+        keep.append(s)
+    if len(keep) != len(shots):
+        plan['shots'] = keep
+        plan['summary'] = ' → '.join(s['title'] for s in (keep[0], keep[-1]))[:180]
+
+
+def prepare(inputs, options, trim, direct=False):
+    session = Session(options, direct=direct)
     samples, events, stats = discover(inputs, session, trim)
     plan = story(inputs, session, samples, events, stats)
-    colorize(inputs, session, plan, trim)
+    candidates = colorize(inputs, session, plan, trim)
+    prune_unconfirmed(plan, candidates, session, stats)
     edit(inputs, session, plan, stats, trim)
     critique(inputs, session, plan, stats, trim)
+    if not options['prompt'].strip():
+        # В середине файла мог быть слышен мотор, хотя выбран только тихий риф.
+        levels = (audio_level(inputs[s['source']], s['start'], s['span'])
+                  for s in plan['shots'] if not s['photo'])
+        plan['sound'] = any(db is not None and db > -60 for db in levels)
     return plan
 
 
 if __name__ == '__main__':
     signal.signal(signal.SIGTERM, stop_processing)
     request = json.load(sys.stdin)
-    plan = prepare(request['inputs'], request['options'], sys.argv[2])
+    with local_server(root) as direct:
+        plan = prepare(request['inputs'], request['options'], sys.argv[2], direct=direct)
     report('Сохранение плана')
     with os.fdopen(os.open(sys.argv[1], os.O_CREAT|os.O_EXCL|os.O_WRONLY, 0o600), 'w') as out:
         json.dump(plan, out, allow_nan=False)

@@ -13,3 +13,7 @@ Use supplied integer IDs only. Subject is a short descriptive noun phrase in Rus
 - hunt: a visible pursuit of a distinct target
 - interaction: directed response between subjects
 Only use those last three for convincing evidence across distinct times. Proximity alone is insufficient. When unsure use observation. Avoid inferences about intent, depth and true color.
+
+For a visible action include "phase":"entry" if the middle frame catches its start and more time is needed afterwards, "exit" if it catches the end and more time is needed before, "middle" otherwise. Keep separate story beats such as a change from a wide school to a close turn. Do not return every frame of one pass. For a single V check the entire timeline before choosing. Never copy the example ID unless observed. Stop after maxEvents.
+
+Use concise grammatical Russian captions. Prefer a broad noun plus visible setting. Examples: "Стая над рифом", "Рыба у актинии", "Черепаха на дне". Never infer a fish species from hue or habitat alone. Do not treat a bright fold of a host anemone as another fish. Distinguish a short sweep across rubble from a legible habitat shot. Flag a repeated pass as repeatOf, but keep a genuinely new angle.

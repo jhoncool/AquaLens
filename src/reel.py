@@ -222,9 +222,15 @@ def render(inputs, chosen, out, trim, settings):
             if last and fade:
                 vf += f",fade=t=out:s={frames-fade-1}:n={fade}"
             audio = "0:a:0" if sound and item["audio"] and not m.photo else "1:a:0"
-            release = min(length/2, max(.35, fade/FPS)) if last else .06
-            af = (f"aresample=48000,asetpts=PTS-STARTPTS,apad,atrim=end_sample={frames*1600},"
-                  f"afade=t=in:d=0.04,afade=t=out:st={length-release}:d={release}")
+            attack = .12 if k == 0 or chosen[k-1].moment.source != m.source else .04
+            release = (min(length/2, max(.35, fade/FPS)) if last else
+                       .12 if chosen[k+1].moment.source != m.source else .06)
+            # Громкие выдохи могут быть на 20–30 дБ выше звука рифа.
+            # Смягчаем только пики, не поднимая шум и тишину между ними.
+            dynamics = ("acompressor=threshold=0.045:ratio=3:attack=12:release=400:knee=2.5,"
+                        if audio == "0:a:0" and not settings.get("prompt", "").strip() else "")
+            af = (f"aresample=48000,asetpts=PTS-STARTPTS,{dynamics}apad,atrim=end_sample={frames*1600},"
+                  f"afade=t=in:d={min(length/2, attack)},afade=t=out:st={length-release}:d={release}")
             part = base/f"p{k}.mov"
             # Звук кодируем в AAC один раз, чтобы стыки не накапливали задержку.
             sp.run(ff+["-i", src, "-f", "lavfi", "-i", "anullsrc=r=48000:cl=stereo",
@@ -237,7 +243,7 @@ def render(inputs, chosen, out, trim, settings):
         listing = base/"list.txt"
         listing.write_text("\n".join(parts)+"\n")
         report("Сохранение готового ролика…")
-        audio_args = ["-c:a", "aac"] if sound else ["-an"]
+        audio_args = ["-c:a", "aac", "-b:a", "192k"] if sound else ["-an"]
         sp.run(ff+["-f", "concat", "-safe", "1", "-i", listing, "-c:v", "copy"] +
                audio_args+(["-tag:v", "hvc1"] if hevc else [])+["-movflags", "+faststart", out], check=True, timeout=120)
 

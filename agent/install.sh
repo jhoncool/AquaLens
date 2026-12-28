@@ -13,6 +13,7 @@ export PATH="$node_bin:$PATH"
 root="$HOME/Library/Application Support/AquaLens"
 mkdir -p "$root"/{agent,project,models,server,video/bin}
 cp start.py "$root/start.py"
+cp ../src/omlx_session.py "$root/omlx_session.py"
 cd "$root"
 ln -sfn "$node_bin/node" node
 npm install --prefix "$root" --no-audit --no-fund --save-exact @earendil-works/pi-coding-agent@1.9.1

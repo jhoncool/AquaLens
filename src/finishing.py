@@ -26,11 +26,15 @@ def edges(shot, points, critic=False):
     a, b = shot['start'], shot['start']+shot['span']
     movement = [max((risk(p) for p in points if lo < p.at < hi), default=0.)
                 for lo, hi in ((a, a+.68), (b-.68, b))]
-    pad = 1.1 if shot['event'] in ('Кормление', 'Взаимодействие', 'Преследование', 'Появление') else .65
+    pad = 1.1 if shot['event'] in ('Кормление', 'Взаимодействие', 'Преследование',
+                                   'Появление', 'Поворот', 'Проплыв') else .65
     for k, (name, room) in enumerate((('head', shot['center']-a), ('tail', b-shot['center']))):
         if critic and movement[k] < .8:
             continue
-        trim = min(9 if critic else 18, int((room-pad)*FPS), shot['frames']//8)
+        guard = max(pad, shot.get('_tailRoom', 0.)) if k else pad
+        if '_motion' in shot:
+            guard = max(guard, abs(shot['_motion'][k]-shot['center'])+.2)
+        trim = min(9 if critic else 18, int((room-guard)*FPS), shot['frames']//8)
         if trim >= 5:
             options[name] = (trim, 0) if not k else (0, trim)
     if not critic and 'head' in options and 'tail' in options:
@@ -92,11 +96,14 @@ def review_batches(session, rows, data, key, allowed, **context):
 def edit(inputs, session, plan, stats, trim):
     session.begin(4)
     shots = plan['shots']
+    if not session.options['prompt'].strip() and plan['ending'] == 'fade':
+        shots[-1]['_tailRoom'] = 1.5
     allowed, data, jobs = {}, [], []
     for i, s in enumerate(shots, 1):
         actions, movement = edges(s, stats[s['source']]['_points'])
         allowed[i] = actions
         data.append(dict(id=i, duration=round(s['frames']/FPS, 2), event=s['event'],
+                         V=s['source']+1, anchor=round(s['center']-s['start'], 2),
                          lead=s.get('lead', False), edgeRisk=movement, allowed=list(actions),
                          trimFrames=actions))
         times = sample_times(s, [0., .09, .22, .50, .78, .91, 1.])
@@ -117,6 +124,14 @@ def edit(inputs, session, plan, stats, trim):
             count += 1
     coverage = '' if session.reviewed == len(shots) else f' Проверено сцен — {session.reviewed}.'
     session.finish(f'Скорость 1×. Уточнены границы сцен — {count} из {len(shots)}.' + coverage)
+
+
+def review_offsets(n, fade):
+    """Показываем и сам переход, даже когда шаг равномерной выборки длиннее него."""
+    offsets = np.linspace(0, n-1, 7).round().astype(int)
+    if fade >= 2 and n >= 7:
+        offsets[-2] = max(offsets[-3]+1, n-1-round(fade/2))
+    return offsets
 
 
 def draft(inputs, session, plan, trim, folder):
@@ -156,7 +171,7 @@ def draft(inputs, session, plan, trim, folder):
     with decoded.open('rb') as stream:
         for i, (start, n) in enumerate(spans):
             pictures = []
-            for offset in np.linspace(0, n-1, 7).round().astype(int):
+            for offset in review_offsets(n, fade if i == len(shots)-1 else 0):
                 stream.seek((start+int(offset))*length)
                 pictures.append(Image.frombytes('RGB', SIZE, stream.read(length)))
             rows.append((f'Shot {i+1}   {start/DRAFT_FPS:.1f} - {(start+n)/DRAFT_FPS:.1f}s', pictures))
@@ -175,7 +190,7 @@ def review_actions(shots, stats, fingerprints):
             actions.append('reduce')
         only_view = sum(other['source'] == s['source'] for other in shots) == 1
         if 1 < i < len(shots) and not only_view and not s.get('lead') and s['event'] not in (
-                'Кормление', 'Взаимодействие', 'Появление', 'Преследование'):
+                'Кормление', 'Взаимодействие', 'Появление', 'Преследование', 'Поворот'):
             # Для удаления нужны и визуальное совпадение нескольких кадров, и вердикт критика.
             if any(np.abs(fingerprints[i-1]-f).mean() < 6.0 for f in fingerprints[:i-1]):
                 actions.append('remove')
@@ -202,6 +217,7 @@ def critique(inputs, session, plan, stats, trim):
     shots = plan['shots']
     allowed, trims = review_actions(shots, stats, signatures)
     data = [dict(id=i, allowed=allowed[i], title=s['title'], lead=s.get('lead', False),
+                 V=s['source']+1, duration=round(s['frames']/FPS, 2),
                  event=s['event']) for i, s in enumerate(shots, 1)]
     session.progress('Просмотр черновика и проверка замечаний')
     fixes, note = review_batches(session, rows, data, 'fixes', allowed, ending=plan['ending'])
@@ -225,8 +241,13 @@ def critique(inputs, session, plan, stats, trim):
         if action != 'remove':
             keep.append(s)
     plan['shots'] = keep
+    keep[-1].pop('_tailRoom', None)
+    for shot in keep:
+        shot.pop('_motion', None)
     coverage = ('Проверен черновик' if session.reviewed == len(shots)
                 else f'Проверено {session.reviewed} из {len(shots)} сцен черновика')
-    session.finish(f'{coverage} {SIZE[0]} × {SIZE[1]}, {DRAFT_FPS} кадров/с. Правок {len(changes)}.')
+    length = sum(s['frames'] for s in keep)/FPS
+    session.finish(f'{coverage} {SIZE[0]} × {SIZE[1]}, {DRAFT_FPS} кадров/с. '
+                   f'Правок {len(changes)}. Сцен после проверки — {len(keep)}. Длина {length:.1f} с.')
     plan['review'] = dict(steps=session.steps, note=note, changes=changes, warnings=session.warnings,
                           agent=os.environ.get("AQUALENS_AGENT", "qwen"))

@@ -214,7 +214,7 @@ def risk(p):
             min(.9, max(0., p.change-.08)*6) + 2.*p.cut)
 
 
-def steady_window(points, start, frames, center, low, high, fps=30):
+def steady_window(points, start, frames, center, low, high, fps=30, action=False):
     """Опора внутри окна. Коротко подрезаем край, если сдвиг не убирает рывок."""
     span = frames / fps
     if not points or span < 1:
@@ -223,12 +223,13 @@ def steady_window(points, start, frames, center, low, high, fps=30):
               if max(low, center-span)-.3 <= p.at <= min(high, center+span)+.3]
     if not nearby:
         return start, frames
-    margin = min(.48, .18*span, max(0., center-low), max(0., high-center))
+    margin = min(1.1, .30*span) if action else min(.48, .18*span)
+    before, after = min(margin, max(0., center-low)), min(margin, max(0., high-center))
 
     def options(length):
         seconds = length / fps
-        lo = max(low, center+margin-seconds)
-        hi = min(high-seconds, center-margin)
+        lo = max(low, center+after-seconds)
+        hi = min(high-seconds, center-before)
         if hi < lo - 1e-6:
             return
         target = start + (span-seconds)*.5

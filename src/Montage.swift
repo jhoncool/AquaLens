@@ -270,7 +270,7 @@ struct MontageSheet: View {
         }
         if s.validSeconds == nil { Text("Введи число от 5 до 180.").foregroundStyle(.orange) }
       } else {
-        Text("Агент выберет длительность сам, до трёх минут.").foregroundStyle(.secondary)
+        Text("Длина зависит от событий. Один проплыв можно оставить целиком, несколько встреч собрать в фильм до трёх минут.").foregroundStyle(.secondary)
           .fixedSize(horizontal: false, vertical: true)
       }
       Divider()

@@ -180,12 +180,13 @@ def choose(shot, decision, anchors, patches=()):
                 indices[conflict] = index
     # The independent pass did not support a specific label. A generic
     # description avoids publishing a confident species guess in the plan.
-    if shot['focus'] == 'single' and seen and shot.get('title') == shot.get('subject'):
+    verified = None
+    if shot['focus'] == 'single' and seen:
         verified = any(isinstance(a, dict) and a.get('visible') is True
                        and integer(a.get('index'), 1, 3, 0) in indices
                        and integer(a.get('confidence'), 70, 100, 0)
                        for a in array(decision.get('actors')))
-        if not verified:
+        if not verified and shot.get('title') == shot.get('subject'):
             title = 'Силуэт в воде' if distinct else 'Подводная сцена'
             shot.update(title=title, subject=title)
             for actor in distinct:
@@ -209,6 +210,7 @@ def choose(shot, decision, anchors, patches=()):
         ('dim', 'Слабый свет'), ('spot', 'Пятно света'), ('green', 'Зелёная вода'),
         ('blue', 'Синяя вода'), ('haze', 'Низкая видимость'))
         if light.get(key, 0.) > (.19 if key == 'spot' else .45)][:4]
+    return verified
 
 
 def decisions(reply, ids):
@@ -220,6 +222,39 @@ def decisions(reply, ids):
         if type(k) == int and k in ids and k not in found and row.get('choice') in tuple(LOOKS):
             found[k] = row
     return found or None
+
+
+def verify_label(shot, decision):
+    """Цветовая проба даёт независимую подпись без подсказки о виде животного."""
+    if not decision or len(shot['actors']) != 1 or 'title' not in shot:
+        return
+    actor = shot['actors'][0]
+    if shot['focus'] == 'school':
+        if 'рыб' in actor['name'].lower() and shot['title'] == shot['subject']:
+            shot.update(title='Стая рыб', subject='Стая рыб')
+            actor['name'] = 'Стая рыб'
+        return
+    if shot['focus'] != 'single':
+        return
+    notes = [a for a in array(decision.get('actors')) if isinstance(a, dict)
+             and a.get('visible') is True and integer(a.get('confidence'), 70, 100, 0)]
+    if len(notes) != 1:
+        return
+    noun = caption(decision.get('noun'), '', 24)
+    # При компактном ответе модель иногда заполняет только name. Оставляем
+    # родовое обозначение без неподтверждённого вида и описания окружения.
+    if not noun and 'рыба' in caption(notes[0].get('name'), '', 42).lower().replace('-', ' ').split():
+        noun = 'Рыба'
+    if not noun.isalpha() or len(noun) < 3:
+        return
+    # Не переносим в план догадки о виде по одной миниатюре. Подпись
+    # колориста ограничена одним существительным, окружение берём из разметки.
+    name = noun.capitalize()
+    actor['name'] = name
+    if name.lower() in shot['title'].lower().split() and shot['title'] != shot['subject']:
+        return
+    suffix = {'reef': ' у рифа', 'wreck': ' у корпуса'}.get(shot.get('habitat'), '')
+    shot.update(title=name + suffix, subject=name)
 
 
 def review_colors(session, data, rows, maps, total):
@@ -243,6 +278,8 @@ def review_colors(session, data, rows, maps, total):
 def colorize(inputs, session, plan, trim):
     session.begin(3)
     shots = plan['shots']
+    unconfirmed = set()
+    original_titles = [s.get('title') for s in shots]
     for start in range(0, len(shots), 8):
         batch = shots[start:start+8]
         jobs, labels, anchors, detail, patches = [], {}, {}, {}, {}
@@ -280,9 +317,16 @@ def colorize(inputs, session, plan, trim):
                 session.warnings.append(f'Для сцены {k} оставлен базовый цвет.')
             current = shots[k-1]
             before = len(current['actors'])
-            choose(current, (result or {}).get(k, {}), images, patches[k])
+            inspect = current.get('_inspect', False)
+            verified = choose(current, (result or {}).get(k, {}), images, patches[k])
+            if verified is False or (inspect and not current['actors']):
+                unconfirmed.add(k-1)
+            if not session.options['prompt'].strip():
+                verify_label(current, (result or {}).get(k))
             if result is not None and k in result and before and not current['actors']:
                 session.warnings.append(f'Сцена {k} · объект не подтверждён. Оставлена обработка среды.')
+    if 'summary' in plan and original_titles != [s.get('title') for s in shots]:
+        plan['summary'] = ' → '.join(s['title'] for s in shots[:3])[:180]
     for shot in shots:
         if shot.get('lead'):
             hero = shot['actors'][0]['name'] if shot['actors'] else shot['subject']
@@ -295,3 +339,4 @@ def colorize(inputs, session, plan, trim):
     parts = sum(len(s.get('layers', [])) for s in shots)
     session.finish(f'Сравнено четыре варианта цвета {coverage}. Областей героев и стай {count}. '
                    f'Отдельных деталей {parts}.')
+    return unconfirmed

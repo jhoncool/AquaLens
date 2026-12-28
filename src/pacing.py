@@ -1,0 +1,175 @@
+"""Ритм автоматического фильма. Модель выбирает события, планировщик — границы."""
+from collections import defaultdict
+
+from encounters import rapid_window, repeat_family
+from survey import risk
+
+ACTION = {'feeding', 'interaction', 'hunt', 'passing', 'turn', 'appearance'}
+
+
+def duration(event, *, lead=False, solo=False, opening=False, closing=False):
+    """Ориентир в секундах до проверки доступного непрерывного интервала."""
+    kind = event['event']
+    if kind in ('feeding', 'interaction', 'hunt'):
+        seconds = 7.5
+    elif kind in ACTION or kind == 'school':
+        seconds = 5.5
+    elif kind == 'detail':
+        seconds = 3.6
+    elif event.get('focus') == 'single':
+        seconds = 4.8
+    else:
+        seconds = 4.
+    if event['confidence'] < 65:
+        seconds = 3.2
+    elif solo:
+        seconds += 2.
+    elif lead:
+        seconds += 1.5
+    elif closing:
+        seconds += 1.
+    elif opening and kind not in ACTION:
+        seconds = min(seconds, 3.5)
+    return seconds
+
+
+def sequence(rows, samples, events, stats, lead, calm):
+    """Не повторяем один ракурс. Сохраняем порядок режиссёра между записями."""
+    def quality(row):
+        k = row['id']
+        src, at, _ = samples[k]
+        ev = events[k]
+        shaky = calm and rapid_window(stats[src]['_points'], at)
+        return ev['score'] + .25*ev['confidence'] - 18*shaky
+
+    # Внутри каждой записи время движется только вперёд. Меняем содержимое
+    # её позиций, чтобы сохранить перебивки из других источников.
+    groups = defaultdict(list)
+    for row in sorted(rows, key=lambda r: samples[r['id']][1], reverse=True):
+        groups[samples[row['id']][0]].append(row)
+    rows = [groups[samples[r['id']][0]].pop() for r in rows]
+    if type(lead) != int or not any(r['id'] == lead for r in rows):
+        lead = max(rows, key=quality)['id']
+    # Исправляем явно слабое начало. Не переносим развязку из середины дубля.
+    first = {}
+    for i, row in enumerate(rows):
+        first.setdefault(samples[row['id']][0], i)
+    best = max(first.values(), key=lambda i: quality(rows[i]))
+    if quality(rows[best]) > quality(rows[0]) + 18:
+        rows.insert(0, rows.pop(best))
+    return rows, lead
+
+
+def motion_run(points, at):
+    """Локальное движение должно продолжаться по обе стороны опоры без панорамы."""
+    # Не достраиваем поведение по одному всплеску или через смену сцены.
+    nearby = [p for p in points if abs(p.at-at) <= 13]
+    active = [p for p in nearby if p.activity >= .32 and risk(p) < .8]
+    if not active:
+        return None
+    pivot = min(range(len(active)), key=lambda i: abs(active[i].at-at))
+    if abs(active[pivot].at-at) > .5:
+        return None
+    left = right = pivot
+    while left and active[left].at-active[left-1].at <= .65:
+        left -= 1
+    while right+1 < len(active) and active[right+1].at-active[right].at <= .65:
+        right += 1
+    a, b = active[left].at, active[right].at
+    if not 2 <= b-a <= 12 or any(risk(p) >= .8 for p in nearby if min(a, at) <= p.at <= max(b, at)):
+        return None
+    return a, b
+
+
+def action_run(key, events, samples, points):
+    """Середина проплыва может быть размечена как спокойное наблюдение."""
+    src, at, _ = samples[key]
+    family = repeat_family(events, key)
+    related = [(t, events[k]) for k, (v, t, _) in samples.items()
+               if v == src and abs(t-at) <= 12 and events[k]['confidence'] >= 65
+               and family & repeat_family(events, k)]
+    if not any(ev['event'] in ACTION or ev['event'] == 'school' for _, ev in related):
+        return None
+    measured = motion_run(points, at)
+    entries = [t for t, ev in related if ev.get('phase') == 'entry' and t <= at]
+    exits = [t for t, ev in related if ev.get('phase') == 'exit' and t >= at]
+    if not entries or not exits:
+        return measured
+    a, b = max(entries), min(exits)
+    if measured:
+        a, b = min(a, measured[0]), max(b, measured[1])
+    if b-a > 12 or any(risk(p) >= .8 for p in points if a <= p.at <= b):
+        return measured
+    return a, b
+
+
+def quiet_view(points, at):
+    """Не сокращаем план по одной неподвижной пробе или при плавном ведении камеры."""
+    near = [p for p in points if abs(p.at-at) <= 1.5]
+    return (len(near) >= 5 and all(p.movement < .04 and p.change < .04 and not p.cut for p in near)
+            and sum(p.activity for p in near)/len(near) < .18)
+
+
+def pace(rows, events, lead, samples, stats):
+    result, runs = [], {}
+    for i, row in enumerate(rows):
+        key = row['id']
+        event = events[key]
+        target = duration(event, lead=key == lead, solo=len(rows) == 1,
+                          opening=i == 0, closing=i == len(rows)-1)
+        # Модель может выделить длинное действие. Не даём случайным 2 или
+        # 15 секундам превратить все наблюдения в мелькание либо ожидание.
+        requested = row.get('seconds', target)
+        length = max(min(6., max(3., target*.75)), min(target*1.4, requested))
+        phase = event.get('phase')
+        anchor = {'entry': .30, 'exit': .67}.get(phase, .5)
+        if phase is None and event['event'] == 'appearance':
+            anchor = .30
+        src, at, _ = samples[key]
+        run = action_run(key, events, samples, stats[src]['_points'])
+        if run:
+            runs[key] = run
+            # Не обрываем видимый проход на номинальной длительности.
+            # Границы исходника, соседние события и бюджет проверяются далее.
+            before, after = max(.5, at-run[0]+.5), max(.75, run[1]-at+.75)
+            length = max(length, before+after)
+            anchor = max(before/length, min(anchor, 1-after/length))
+        elif (i == 0 and len(rows) > 1 and event['event'] in ('observation', 'habitat')
+              and quiet_view(stats[src]['_points'], at)):
+            # Статичное начало затягивает переход к первому действию.
+            length = min(length, 3.5)
+        result.append(dict(row, seconds=length, kind='video', anchor=anchor,
+                           action=key in runs or event['event'] in ACTION or event['event'] == 'school'))
+    # В большом обзоре не отдаём всё время одной серии ракурсов.
+    groups = defaultdict(list)
+    for row in result:
+        groups[samples[row['id']][0]].append(row)
+    if len(groups) >= 3:
+        total = sum(r['seconds'] for r in result)
+        for group in groups.values():
+            if len(group) == 1:
+                continue
+            length = sum(r['seconds'] for r in group)
+            cap = min(14., max(6., .72*(total-length)))
+            if length > cap:
+                for row in group:
+                    row['seconds'] = max(2., row['seconds']*cap/length)
+    return result, runs
+
+
+def boundaries(points, center, duration, fps):
+    """Между пробами точное место склейки неизвестно. Берём её безопасную сторону."""
+    low, high = 0., duration
+    for i, p in enumerate(points):
+        if not p.cut:
+            continue
+        if p.at <= center:
+            low = p.at
+        else:
+            high = min(duration, p.at, max(center, points[i-1].at) + 1/fps)
+            # Если вся сцена представлена одной пробой, безопасный запас
+            # оставил бы один кадр. Берём отрезок до следующей склейки.
+            if high-low < .1:
+                high = min(duration, p.at)
+            break
+    return low, high
