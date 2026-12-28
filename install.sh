@@ -17,8 +17,12 @@ cleanup_stage() {
     fi
 }
 trap cleanup_stage EXIT
-AQUALENS_BUILD_APP="$stage/AquaLens.app" ./src/build.sh
+AQUALENS_AUTOPILOT=0 AQUALENS_BUILD_APP="$stage/AquaLens.app" ./src/build.sh
 codesign --verify --deep --strict "$stage/AquaLens.app"
+if [[ "$(plutil -extract CFBundleIdentifier raw "$stage/AquaLens.app/Contents/Info.plist")" != local.aqualens.editor ]]; then
+    echo "У собранной программы другой идентификатор. Установка остановлена." >&2
+    exit 1
+fi
 
 # Подменяем пакет целиком. При ошибке замены старая версия остаётся на месте.
 swift -module-cache-path "${TMPDIR:-/tmp}/AquaLensModules" - "$stage" "$target" <<'SWIFT'

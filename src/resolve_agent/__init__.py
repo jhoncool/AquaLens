@@ -1,1 +1,1 @@
-"""Local optional finishing for the separate AquaLens Auto build."""
+"""Local and optional DaVinci Resolve finishing for automatic imports in AquaLens."""

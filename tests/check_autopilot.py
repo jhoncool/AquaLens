@@ -5,6 +5,7 @@ Uses generated video, no personal recordings, Resolve, screen access or model.
 import json
 import os
 from pathlib import Path
+import plistlib
 import subprocess
 import sys
 import tempfile
@@ -14,6 +15,12 @@ import numpy as np
 
 
 def check(bundle):
+    info = plistlib.loads((bundle/'Contents/Info.plist').read_bytes())
+    names = {'local.aqualens.editor': 'AquaLens', 'local.aqualens.autopilot': 'AquaLens Auto'}
+    assert info['CFBundleName'] == names[info['CFBundleIdentifier']]
+    assert info['AquaLensAutopilot'] is True
+    assert any('public.movie' in doc['LSItemContentTypes'] and doc['LSHandlerRank'] == 'Alternate'
+               for doc in info['CFBundleDocumentTypes'])
     sys.path.insert(0,str(bundle/'Contents/Resources'))
     from reel import Moment, Shot
     from resolve_agent import media, motion, offline, review, finish
@@ -92,7 +99,7 @@ def check(bundle):
         from PIL import Image
         actual = review.small(Image.fromarray((sample/257.).round().astype(np.uint8)))
         assert np.abs(actual-expected).mean()<.035
-        print('AquaLens Auto · aligned ProRes, stabilisation, ABCE proofs, selective MP4 · OK')
+        print(info['CFBundleName'], '· aligned ProRes, stabilisation, ABCE proofs, selective MP4 · OK')
 
 
 if __name__ == '__main__':

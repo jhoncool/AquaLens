@@ -164,7 +164,7 @@ def write(folder, job, info, verdict, directory):
 <meta name="viewport" content="width=device-width,initial-scale=1">
 <meta http-equiv="Content-Security-Policy" content="default-src 'none'; img-src data:; style-src 'unsafe-inline'">
 <title>Цвет фильма · AquaLens</title><style>{STYLE}</style><main><header>
-<div class="line"><div class="brand">AquaLens Auto &nbsp; / &nbsp; {engine}</div>
+<div class="line"><div class="brand">Автомонтаж &nbsp; / &nbsp; {engine}</div>
 <a href="AquaLens.mp4">Открыть фильм · {seconds} с ↗</a></div>
 <h1>Как выбран цвет</h1>
 {summary(info, verdict['choices'])}

@@ -2,9 +2,9 @@ import AVFoundation
 import SwiftUI
 import UniformTypeIdentifiers
 
-// Only the separately named local build has the import trigger. A saved
-// document, model reply or URL cannot enable unattended processing.
+// The bundle enables automatic import. A saved document or model reply cannot enable it.
 enum AutoEdition {
+  static let name = Bundle.main.object(forInfoDictionaryKey: "CFBundleName") as? String ?? "AquaLens"
   static let enabled = Bundle.main.object(forInfoDictionaryKey: "AquaLensAutopilot") as? Bool == true
   static let batch = enabled && CommandLine.arguments.dropFirst().first == "--batch"
 
@@ -55,7 +55,8 @@ enum AnalysisAgent: String, Codable {
 
 // Выбор относится только к текущему запуску. Документы не меняют маршрут анализа.
 func agentProcess(_ agent: AnalysisAgent) -> Process {
-  let original = AutoEdition.enabled ? UserDefaults(suiteName: "local.aqualens.editor") : nil
+  let original = Bundle.main.bundleIdentifier == "local.aqualens.autopilot"
+    ? UserDefaults(suiteName: "local.aqualens.editor") : nil
   let custom = UserDefaults.standard.string(forKey: "AgentDirectory")
     ?? original?.string(forKey: "AgentDirectory")
   let root: URL

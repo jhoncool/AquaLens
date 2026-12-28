@@ -90,7 +90,7 @@ struct Home: View {
       Image(systemName: "water.waves").font(.system(size: 26, weight: .medium))
         .foregroundStyle(aqua).accessibilityHidden(true)
       HStack(alignment: .firstTextBaseline, spacing: 8) {
-        Text(AutoEdition.enabled ? "AquaLens Auto" : "AquaLens")
+        Text(AutoEdition.name)
           .font(.system(size: 20, weight: .semibold))
         if let version = Bundle.main.object(forInfoDictionaryKey: "CFBundleShortVersionString")
           as? String, !version.isEmpty
@@ -350,7 +350,7 @@ struct Home: View {
       styleMask: [.titled, .closable, .miniaturizable, .resizable], backing: .buffered, defer: false
     )
     window.delegate = self
-    window.title = AutoEdition.enabled ? "AquaLens Auto" : "AquaLens"
+    window.title = AutoEdition.name
     window.appearance = NSAppearance(named: .darkAqua)
     window.isReleasedWhenClosed = false
     window.contentView = NSHostingView(rootView: Home(s: studio))

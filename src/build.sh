@@ -13,8 +13,6 @@ cp resolve_agent/*.py resolve_agent/*.lua "$app/Contents/Resources/resolve_agent
 if [[ "${AQUALENS_AUTOPILOT:-0}" == 1 ]]; then
   plutil -replace CFBundleName -string 'AquaLens Auto' "$app/Contents/Info.plist"
   plutil -replace CFBundleIdentifier -string 'local.aqualens.autopilot' "$app/Contents/Info.plist"
-  plutil -insert AquaLensAutopilot -bool true "$app/Contents/Info.plist"
-  plutil -insert CFBundleDocumentTypes -json '[{"CFBundleTypeName":"Movies","CFBundleTypeRole":"Viewer","LSHandlerRank":"Alternate","LSItemContentTypes":["public.movie"]}]' "$app/Contents/Info.plist"
 fi
 cp AquaLens.icns "$app/Contents/Resources/"
 codesign --force --sign - "$app"
