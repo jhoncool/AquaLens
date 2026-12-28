@@ -12,7 +12,7 @@ from PIL import Image
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "src"))
 from boards import NAMES, Session
-from colorist import choose, colorize
+from colorist import choose, colorize, refine
 from discovery import Window, best_ids, validated_events
 from finishing import edges, instructions, review_actions, tighten
 from pipeline import direction, prepare, subjects
@@ -126,6 +126,27 @@ class ScoutTests(unittest.TestCase):
 
 
 class GradingTests(unittest.TestCase):
+    def test_restored_amber_does_not_warm_a_whole_shell_or_school(self):
+        original = Image.new('RGB', (200, 100), (30, 132, 143))
+        balanced = Image.new('RGB', original.size, (154, 153, 148))
+        balanced.paste((190, 135, 61), (0, 0, 200, 40))
+        # The balanced preview has 40% amber and 60% neutral patches even
+        # inside a narrow region. There is no amber in the original.
+        for palette in ('natural', 'amber', 'olive', 'red'):
+            note = dict(palette=palette, confidence=92)
+            for width, group in ((1., False), (.15, False), (.12, True)):
+                actor = dict(name='Животное', box=[0., 0., width, 1.])
+                result = refine(actor, note, original, balanced, group)
+                self.assertEqual((result['palette'], result['accent']), ('natural', 'neutral'))
+        # A small isolated animal and a warm mark present in the source
+        # retain their supported accent.
+        actor = dict(name='Рыба', box=[0., 0., .12, 1.])
+        natural = dict(palette='natural', confidence=87)
+        self.assertEqual(refine(actor, natural, original, balanced, False)['palette'], 'amber')
+        actor = dict(name='Рыба', box=[0., 0., 1., 1.])
+        amber = dict(palette='amber', confidence=87)
+        self.assertEqual(refine(actor, amber, balanced, balanced, False)['accent'], 'warm')
+
     def test_water_and_torch_do_not_cross_cut(self):
         low = np.full((180, 320), 12.)
         low[60:90, 60:90] = 236

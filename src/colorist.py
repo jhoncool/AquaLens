@@ -92,6 +92,10 @@ def refine(actor, note, original, balanced, group):
         actor['box'] = localize(balanced, actor['box'], palette)
     rect = actor['box']
     raw, graded = evidence(original, rect), evidence(balanced, rect)
+    # Match the small-subject cutoff in ZoneTrack. A broad warm patch that
+    # appears only after grading may be the reef, or the shell's own shadow.
+    # Keep detailed keys, without tinting the complete animal or school.
+    small = not group and (rect[2]-rect[0]) * (rect[3]-rect[1]) < .15
     if palette != 'natural':
         support = graded[palette]
         if confidence < 55 or support < .042:
@@ -101,11 +105,13 @@ def refine(actor, note, original, balanced, group):
               and support <= evidence(balanced, [0, 0, 1, 1])[palette] + .12):
             # В воде того же цвета одной доли синих пикселей недостаточно.
             palette = 'natural'
+        elif not small and palette in ('amber', 'olive', 'red') and raw[palette] < .025:
+            palette = 'natural'
         elif raw[palette] < .025:
             confidence = min(confidence, 68)
     # При утрате красного усиливаем уже видимый в пробе тёплый рисунок
     # с пониженной уверенностью. Вид животного нигде не задан.
-    if (palette == 'natural' and not group and confidence >= 65
+    if (palette == 'natural' and small and confidence >= 65
             and raw['amber'] < .02 and .19 < graded['amber'] < .65
             and graded['amber'] > graded['blue'] and graded['silver'] > .17):
         palette, confidence = 'amber', 60
