@@ -276,6 +276,40 @@ import Foundation
     precondition(abs(paleTip[0]-paleTip[1]) < abs(priorTip[0]-priorTip[1])
                  && abs(brightness(paleTip.map(UInt8.init))-brightness(priorTip.map(UInt8.init))) < 380,
                  "Окраска или пересвет на светлом кончике")
+    // The shaded branch and the flank share the same centre RGB.
+    // Only the flank has adjacent scales with pronounced warm chroma.
+    let shade = field(CIColor(red: 0.08, green: 0.38, blue: 0.42))
+    let tip = field(CIColor(red: 0.33, green: 0.63, blue: 0.54))
+      .cropped(to: CGRect(x: 397, y: 0, width: 11, height: 64)).composited(over: shade)
+    let withScales = field(CIColor(red: 0.19, green: 0.62, blue: 0.31))
+      .cropped(to: CGRect(x: 408, y: 0, width: 15, height: 64)).composited(over: tip)
+    let branchInShade = engine.filter(tip, fauna)
+    let flankInShade = engine.filter(withScales, fauna)
+    for x in [400, 402, 404, 406] {
+      let branch = read(branchInShade, x), fish = read(flankInShade, x)
+      precondition(abs(branch[0]-branch[1]) < 14, "Оранжевый всплеск в тени \(branch)")
+      precondition(fish[0]-fish[1] > 42 && fish[1]-fish[2] > 18,
+                   "Потерян тёплый цвет по соседству с чешуёй \(fish)")
+    }
+    // Check the transition into deeper shade as the red channel drops.
+    for red in [0.33, 0.27, 0.20, 0.15, 0.10] {
+      let shadow = field(CIColor(red: red * 0.50, green: 0.35, blue: 0.37))
+      let end = field(CIColor(red: red, green: 0.49, blue: 0.43))
+        .cropped(to: CGRect(x: 397, y: 0, width: 11, height: 64)).composited(over: shadow)
+      let shaded = read(engine.filter(end, fauna), 402)
+      precondition(abs(shaded[0]-shaded[1]) < 19, "Скачок при затенении ветви \(shaded)")
+    }
+    // At depth even neighbouring scales may have too little chroma to
+    // pass the strong mark test. Exercise the fourth blurred mask.
+    let deepShade = field(CIColor(red: 0.045, green: 0.35, blue: 0.41))
+    let faint = field(CIColor(red: 0.095, green: 0.49, blue: 0.43))
+      .cropped(to: CGRect(x: 397, y: 0, width: 11, height: 64)).composited(over: deepShade)
+    let group = field(CIColor(red: 0.046, green: 0.45, blue: 0.33))
+      .cropped(to: CGRect(x: 408, y: 0, width: 12, height: 64)).composited(over: faint)
+    let alone = read(engine.filter(faint, fauna), 402)
+    let together = read(engine.filter(group, fauna), 402)
+    precondition(alone[0]-alone[1] < 22 && together[0]-together[1] > 44,
+                 "Не учтено соседство тёплых чешуек в тени \(alone) \(together)")
     let violet = field(CIColor(red: 0.63, green: 0.23, blue: 0.74))
     let purple = read(engine.filter(violet,fauna),402)
     precondition(purple[0] > purple[1]+45 && purple[2] > purple[1]+60,

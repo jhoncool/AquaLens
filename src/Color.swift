@@ -571,15 +571,20 @@ final class Engine: @unchecked Sendable {
       float band = smoothstep(0.029,0.154,max(dark,light));
       float edge = smoothstep(0.065,0.238,max(abs(left.g-p.g),abs(right.g-p.g)));
       float bar = max(band,0.51*edge)*smoothstep(0.036,0.120,p.b-p.g);
-      return vec4(mid*trace,smoothstep(0.155,0.305,p.g-p.b),bar,1.0);
+      // In shade, a group of weaker scales with little blue can be as
+      // informative as a single bright mark. Pack four masks into one
+      // blur. The half range keeps RGB <= alpha for premultiplication.
+      float core = smoothstep(0.074,0.152,p.g-p.b)*(1.0-smoothstep(0.376,0.518,p.b));
+      return 0.5*vec4(mid*trace,smoothstep(0.155,0.305,p.g-p.b),bar,1.0+core);
     }
     """)
   private static let pigment = CIColorKernel(source: """
     kernel vec4 pigment(__sample base, __sample p, __sample avg, __sample wide,
-                        __sample area, __sample scales, __sample above, __sample below,
+                        __sample area, __sample masks, __sample above, __sample below,
                         float power, float blue, float green,
                         float split, float width) {
       if (destCoord().x < width*split) return base;
+      vec4 scales = 2.0*masks-vec4(0.0,0.0,0.0,1.0);
       vec3 near = mix(avg.rgb,p.rgb,0.46);
       float hue = near.g-near.b;
       float local = area.b-area.g;
@@ -631,6 +636,22 @@ final class Engine: @unchecked Sendable {
       float glint = smoothstep(0.583,0.764,y)*smoothstep(0.012,0.072,hue)
                   *(1.0-smoothstep(0.138,0.213,excessGreen));
       result += vec3(0.88,-0.256,0.025)*min(0.158,excessGreen)*glint*pale*power;
+      // A passing fin can shade a pale branch enough to defeat the
+      // highlight check. Look for neighbouring scales with a stronger
+      // loss of blue before adding orange on a reflective surface.
+      float ratio = area.r/max(0.16,area.g);
+      float sheen = smoothstep(0.24,0.354,wide.b)*smoothstep(0.062,0.159,ratio);
+      float strongCore = smoothstep(0.001,0.012,scales.g)*smoothstep(-0.033,0.016,-local)
+                       * (1.0-smoothstep(0.363,0.441,ratio));
+      float shadedCore = smoothstep(0.012,0.03,scales.a)*(1.0-smoothstep(0.18,0.23,ratio));
+      float weak = (1.0-smoothstep(0.022,0.085,local))
+                 * (1.0-smoothstep(0.197,0.307,hue));
+      // Allow neutralisation plus a small warm tint. Limit the extra
+      // R-G by reducing this layer, preserving the underlying grade.
+      float cap = max(0.0,base.g-base.r)+0.036;
+      float added = (result.r-result.g)-(base.r-base.g);
+      float excess = 1.0-min(1.0,cap/max(0.001,added));
+      result = mix(result,base.rgb,excess*weak*sheen*(1.0-max(strongCore,shadedCore)));
       // Distinguish a reflected silver bar from a yellow back by the
       // recorded blue excess. Keep the dark bars and the blue water intact.
       float silver = smoothstep(0.21,0.39,blue)*smoothstep(0.09,0.24,local)

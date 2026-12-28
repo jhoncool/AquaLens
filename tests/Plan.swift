@@ -26,6 +26,17 @@ import Foundation
     try fm.createSymbolicLink(at: alias, withDestinationURL: files[0])
     picker.openFiles([files[0], files[1], alias])
     precondition(picker.reelFiles == files && !picker.editingReel && picker.agentTask == nil)
+    // Finder can return its file representations asynchronously. The
+    // first URL for each original determines the order in the batch.
+    let dropped = Studio()
+    let providers = [files[1], files[0], files[1], alias].map { NSItemProvider(object: $0 as NSURL) }
+    dropped.receiveDrop(providers)
+    let deadline = Date().addingTimeInterval(5)
+    while dropped.reelFiles.isEmpty && dropped.error == nil && Date() < deadline {
+      RunLoop.main.run(until: Date().addingTimeInterval(0.01))
+    }
+    precondition(dropped.error == nil && dropped.reelFiles == [files[1], files[0]])
+    precondition(!dropped.editingReel && dropped.agentTask == nil)
     let existing = folder.appendingPathComponent("one-Color.mp4")
     try Data([7]).write(to: existing)
     let other = folder.appendingPathComponent("b/ONE.mov")
