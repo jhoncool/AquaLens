@@ -62,11 +62,16 @@ def measurements(ref, test):
     shifted = (G-B)/np.maximum(.02,R-B)
     gold = orange & (shifted > .59) & (shifted-hue > .08) & (G-B > .12)
     loss = gold.sum()/max(orange.sum(),32*len(ref))
+    # A distinct violet marking requires both red and blue evidence. A
+    # saturated blue background alone cannot be used to infer a purple fish.
+    violet = (r-g > .115) & (b-g > .125) & (np.maximum(r,b) > .45) & (y > .18)
+    faded = violet & ((R-G < .42*(r-g)) | (B-G < .42*(b-g)))
+    violet_loss = faded.sum()/max(violet.sum(),32*len(ref))
     drift = np.mean(z-y, axis=(1,2))
     return {k: round(float(v),5) for k,v in dict(
         shift=delta.mean(), detail=np.percentile(delta,99.9), water=kept,
         clipped=(clipped.mean()-original.mean()), whiteCast=tinted.mean(), yellow=warm.mean(),
-        bluePush=push, neutralLoss=fraction, orangeLoss=loss,
+        bluePush=push, neutralLoss=fraction, orangeLoss=loss, violetLoss=violet_loss,
         light=np.max(abs(drift)), variation=np.ptp(drift),
         contrast=(np.std(z)/max(.001,np.std(y)))).items()}
 
@@ -84,6 +89,8 @@ def reject(m):
         return 'cast'
     if m['orangeLoss'] > .38:
         return 'orange'
+    if m['violetLoss'] > .42:
+        return 'violet'
     if m['contrast'] < .73:
         return 'flat'
     if m['shift'] < .0014 and m['detail'] < .047:
@@ -100,13 +107,15 @@ def densest(weight, w, h):
 
 
 def warm_focus(a):
-    """Give the judge a close view of small, saturated warm markings.
+    """Give the judge a close view of small orange or violet markings.
 
     A raw green mark may be part of the reef. Once the base grade has
     separated the colours, refine the location before comparing recipes.
     """
     r,g,b = np.moveaxis(a,-1,0)
     weight = np.maximum(0.,np.minimum(r-g-.174,r-b-.39))*((g-b>.08)&(g>.216)&(r>.52))
+    violet = np.minimum(r-g-.115,b-g-.125)*((np.maximum(r,b)>.45)&(a @ LUMA>.18))
+    weight = np.maximum(weight,violet)
     weight[:,int(SIZE[1]*.93):] = 0
     # Maximise colour evidence in the centre, leaving a margin for fins.
     j,x,y,mass = densest(weight,75,43)

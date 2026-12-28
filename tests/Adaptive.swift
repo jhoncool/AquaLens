@@ -260,6 +260,22 @@ import Foundation
       precondition(read(restored,x) == read(waterOnly,x), "Оранжевая кайма со стороны воды")
     }
     precondition(read(engine.filter(flank,fauna,0.5),402) == read(flank,402))
+    // A dark crease on a bright, pale branch has approximately the same
+    // green-blue difference as a warm fin. Its surroundings are different.
+    let paleSurface = field(CIColor(red: 0.32, green: 0.75, blue: 0.65))
+    let gapOnSurface = field(CIColor(red: 0.21, green: 0.61, blue: 0.51))
+      .cropped(to: CGRect(x: 400, y: 0, width: 5, height: 64)).composited(over: paleSurface)
+    let plain = engine.filter(gapOnSurface, blueScene)
+    let withColour = engine.filter(gapOnSurface, fauna)
+    for x in 400...404 {
+      let line = read(withColour, x), reference = read(plain, x)
+      precondition(abs(line[0]-reference[0]) < 13 && line[0]-line[1] < 9,
+                   "Оранжевый контур между светлыми ветвями")
+    }
+    let paleTip = read(withColour, 390), priorTip = read(plain, 390)
+    precondition(abs(paleTip[0]-paleTip[1]) < abs(priorTip[0]-priorTip[1])
+                 && abs(brightness(paleTip.map(UInt8.init))-brightness(priorTip.map(UInt8.init))) < 380,
+                 "Окраска или пересвет на светлом кончике")
     let violet = field(CIColor(red: 0.63, green: 0.23, blue: 0.74))
     let purple = read(engine.filter(violet,fauna),402)
     precondition(purple[0] > purple[1]+45 && purple[2] > purple[1]+60,

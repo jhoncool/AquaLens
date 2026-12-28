@@ -241,6 +241,14 @@ class MixerTests(unittest.TestCase):
         data = np.array([[0.,0.,0.],[.4,.4,.4],[1.,1.,1.]])
         np.testing.assert_allclose(offline.cdl(data,[1,1,1,0,1.08]),data,atol=.00001)
 
+    def test_high_water_anchor_does_not_select_cool_outlines_or_pale_branches(self):
+        # Faint blue on a fin, a shadow on cream coral, an orange flank,
+        # a bright marking and a red-and-blue patch with no need for mixing.
+        patches = np.array([[.04,.39,.41],[.13,.65,.56],[.10,.56,.37],
+                            [.01,.72,.23],[.55,.27,.75]],np.float32)
+        _,_,alpha = offline.fusion(patches,[.081,.05,1.13])
+        np.testing.assert_allclose(alpha[:,0],[0.,0.,.8,.8,0.],atol=.0001)
+
     def test_no_filter_expression_from_model(self):
         with TemporaryDirectory() as tmp, self.assertRaises(ValueError):
             offline.filters(Path(tmp),dict(mix=None),'A;[0:v]')
@@ -301,6 +309,23 @@ class MixerTests(unittest.TestCase):
         # A few compression speckles must not disqualify a whole shot.
         good[:,21,40:42] = (.71,.63,.16)
         self.assertIsNone(review.reject(review.measurements(ref,good)))
+
+    def test_violet_patch_is_preserved_separately_from_blue_water_and_orange(self):
+        ref = np.full((3,216,384,3),(.12,.42,.68),np.float32)
+        ref[:,51:64,164:184] = (.61,.27,.71)
+        ref[:,70:75,172:197] = (.77,.45,.20)
+        pos,(x,y,right,bottom) = review.warm_focus(ref)
+        self.assertTrue(x <= 164*5 < 184*5 <= right and y <= 51*5 < 64*5 <= bottom)
+        for colour in ((.23,.36,.69),(.79,.47,.23),(.58,.58,.60)):
+            bad = ref.copy()
+            bad[:,51:64,164:184] = colour
+            self.assertEqual(review.reject(review.measurements(ref,bad)), 'violet')
+        mild = ref.copy()
+        mild[...,2] += .02
+        mild[:,51,164:167] = (.14,.45,.80)
+        self.assertIsNone(review.reject(review.measurements(ref,mild)))
+        blue = np.full_like(ref,(.16,.39,.91))
+        self.assertIsNone(review.warm_focus(blue))
 
     def test_close_up_prioritizes_warm_flank_over_the_date(self):
         a = np.full((3,216,384,3),(.14,.42,.64),np.float32)

@@ -25,6 +25,11 @@ def fusion(rgb, coefficients):
     t = np.clip((-x-.025)*10.5,0,1)
     alpha = (.80*t*t*(3.-2.*t)*np.clip((g-.09)*7.,0,1)
              * np.clip((.94-g)*7.,0,1)*np.clip((.28-r)*9.,0,1))
+    # A shot's blue-water anchor can also select a shadow on a pale
+    # branch. Require absolute warmth and suppress light blue reflections.
+    # Strong G-B separation can still support a bright orange marking.
+    alpha *= (np.clip((g-b+.008)*9.,0,1)
+              * np.clip((.49-b)*6.+np.maximum(0.,g-b-.07)*6.,0,1))
     rgb = np.stack([.98*y-2.35*np.maximum(x,0)+.88*np.maximum(-x,0)+.27*r,
                     y-.24*np.maximum(x,0), .94*y+1.49*x+.031], axis=-1)
     full = np.clip(rgb,0.,1.)

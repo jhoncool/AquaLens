@@ -607,6 +607,13 @@ final class Engine: @unchecked Sendable {
       float separate = max(blueLight*mixed,strong);
       float intact = smoothstep(0.51,0.88,area.r/max(0.12,area.g));
       float weight = power*inside*mid*separate*(1.0-intact);
+      // The thin shadow between pale branches can have the same G-B
+      // as an orange flank. Check the light on both sides of the edge.
+      // A strong pigment or open blue water should not trigger this gate.
+      float pale = smoothstep(0.441,0.566,wide.b)*smoothstep(0.483,0.591,area.b)
+                 *smoothstep(0.494,0.599,wide.g)*(1.0-smoothstep(0.114,0.22,hue))
+                 *(1.0-smoothstep(0.062,0.155,local));
+      weight *= 1.0-0.94*pale;
       // Preserve the measured variation along the flank. Raise missing R
       // in proportion to the remaining chroma. Do not colour a whole mask.
       float extra = max(0.0,hue-warm);
@@ -618,6 +625,12 @@ final class Engine: @unchecked Sendable {
       float g = base.g-min(0.075,0.13*gain);
       float b = max(0.37*near.b,base.b-gain*(0.40-0.34*greenLight));
       vec3 result = mix(base.rgb,vec3(r,g,b),weight);
+      // Reduce a weak green cast on these highlights at constant luminance.
+      // Leave genuinely saturated greens and the blue side of an edge alone.
+      float excessGreen = max(0.0,min(base.g-base.r,base.g-base.b));
+      float glint = smoothstep(0.583,0.764,y)*smoothstep(0.012,0.072,hue)
+                  *(1.0-smoothstep(0.138,0.213,excessGreen));
+      result += vec3(0.88,-0.256,0.025)*min(0.158,excessGreen)*glint*pale*power;
       // Distinguish a reflected silver bar from a yellow back by the
       // recorded blue excess. Keep the dark bars and the blue water intact.
       float silver = smoothstep(0.21,0.39,blue)*smoothstep(0.09,0.24,local)

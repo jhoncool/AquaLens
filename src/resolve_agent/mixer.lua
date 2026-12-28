@@ -14,7 +14,11 @@ local function setChannels(mix,c)
     else
         -- Retain some of the base colour even inside the key. Keep a
         -- warm flank distinct from a yellow fin and roll off near white.
-        mix.Intermediate4="0.80*i3*i3*(3-2*i3)*min(1,max(0,(g1-0.09)*7))*min(1,max(0,(0.94-g1)*7))*min(1,max(0,(0.28-r1)*9))"
+        -- Reject cool outlines and pale reflected light even when the
+        -- surrounding blue water raises the anchor for the whole shot.
+        mix.Intermediate4="0.80*i3*i3*(3-2*i3)*min(1,max(0,(g1-0.09)*7))*min(1,max(0,(0.94-g1)*7))"..
+          "*min(1,max(0,(0.28-r1)*9))*min(1,max(0,(g1-b1+0.008)*9))"..
+          "*min(1,max(0,(0.49-b1)*6+max(0,g1-b1-0.07)*6))"
         mix.RedExpression="i4*("..red.."+min(0.063,0.28*max(0,0-i1))*min(1,(1-"..red..")*5))"
         mix.GreenExpression="i4*max(0,"..green.."-min(0.025,0.12*max(0,0-i1)))"
     end
