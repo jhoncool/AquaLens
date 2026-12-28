@@ -228,10 +228,7 @@ struct CutPreview: View {
   private var mode: Int { video.mode }
 
   private var grade: Grade {
-    var value = cut.grade
-    if !s.reel.grade { value.amount = 0 }
-    if !s.reel.adaptive { value.curve = nil }
-    return value
+    s.reel.previewGrade(cut, result: mode == 2)
   }
   private var actors: [Actor] {
     guard let plan = s.proposal, plan.shots.indices.contains(index) else { return [] }
@@ -282,7 +279,7 @@ struct CutPreview: View {
     video.update(
       mode == 0 ? Grade(amount: 0) : grade, stamp: s.stamp,
       subject: zones ? s.reel.subjectPower : 0,
-      reef: zones ? s.reel.reefPower : 0, tone: tone.wrappedValue, actors: actors)
+      reef: zones && grade.reefLook == nil ? s.reel.reefPower : 0, tone: tone.wrappedValue, actors: actors)
   }
 
   var body: some View {
@@ -337,13 +334,13 @@ struct CutPreview: View {
           Text(String(format: "%.1f / %.1f с   ·   1×", video.elapsed, cut.span)).monospacedDigit()
         }.buttonStyle(.plain).disabled(!video.ready || video.failed)
       }
-      if !cut.box.isEmpty || !cut.reef.isEmpty {
+      if !cut.box.isEmpty || !cut.reef.isEmpty || s.reel.reefLook != nil {
         HStack(spacing: 18) {
           Toggle("Зоны", isOn: $s.reel.zones)
           if !cut.box.isEmpty {
             power("Герой / стая", $s.reel.subjectPower, aqua)
           }
-          if !cut.reef.isEmpty {
+          if !cut.reef.isEmpty || s.reel.reefLook != nil {
             power(cut.habitat == "wreck" ? "Корпус" : "Кораллы", $s.reel.reefPower, .orange)
           }
           Spacer(minLength: 0)

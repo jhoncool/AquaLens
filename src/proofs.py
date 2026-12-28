@@ -10,6 +10,11 @@ from boards import compact
 from reel import FPS, zone_options
 
 
+def reef_look(shot, options):
+    if options.get("grade", True) and options.get("zones", True) and shot.get("habitat") != "wreck":
+        return options.get("reefLook")
+
+
 def zones_for(shot, options):
     if not options.get("zones", True) or shot.get("grade", {}).get("amount") == 0:
         return None
@@ -20,11 +25,19 @@ def zones_for(shot, options):
     for name in ("habitat", "layers"):
         if shot.get(name):
             hints[name] = shot[name]
-    return zone_options(hints, shot["center"], options)
+    zones = zone_options(hints, shot["center"], options)
+    if reef_look(shot, options):
+        # Keep actor tracks but never apply a second tint over the new mask.
+        zones["reefPower"] = 0.
+    return zones
 
 
 def export_grade(shot, options):
     grade = dict(shot['grade'])
+    grade.pop("reefLook", None)
+    grade.pop("reefPower", None)
+    if look := reef_look(shot, options):
+        grade.update(reefLook=look, reefPower=options.get("reefPower", .40))
     if not options.get("grade", True):
         grade["amount"] = 0.
     if not options.get("adaptive", True):

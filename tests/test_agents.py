@@ -128,7 +128,7 @@ class FullVideoTests(unittest.TestCase):
         grade = dict(amount=.5, curve=[dict(at=7.)], stamp="crop", zones={"focus": "reef"})
         with patch("whole.analyze", return_value=grade) as agent, \
                 patch("whole.subprocess.run", side_effect=run):
-            whole.correct(self.source, 18., self.dest, "Trim", "h264")
+            whole.correct(self.source, 18., self.dest, "Trim", "h264", "automatic")
         agent.assert_called_once_with(str(self.source), 18.)
         self.assertEqual([args[args.index("-c:a")+1] for args in commands[1:]], ["copy", "aac"])
         self.assertEqual(self.dest.read_bytes(), b"muxed")
@@ -150,10 +150,31 @@ class FullVideoTests(unittest.TestCase):
             self.assertEqual(settings["light"], grade["light"])
             self.assertEqual(list(self.root.iterdir()), [self.source])
 
+    def test_reef_looks_share_local_curve_without_agent_or_stacked_masks(self):
+        from survey import Probe
+        points = [Probe(t, [5, 75, 21, 43, 84, 87, 121, 0, 0]) for t in (0., 1.)]
+        settings = []
+        for look in ("reefSoft", "reefVivid", None):
+            with self.subTest(look=look), patch("whole.survey", return_value=(points, [])), \
+                    patch("whole.analyze") as agent, patch("whole.local_color") as zones, \
+                    patch("whole.subprocess.run", side_effect=SystemExit(143)) as render, \
+                    self.assertRaises(SystemExit):
+                whole.correct(self.source, 2., self.dest, "Trim", "hevc", *([look] if look else []))
+            agent.assert_not_called()
+            zones.assert_not_called()
+            grade = json.loads(render.call_args.kwargs["input"])
+            self.assertEqual(grade.pop("reefLook"), look or "reefVivid")
+            self.assertNotIn("tracks", grade)
+            self.assertGreater(grade["light"]["blue"], .15)
+            self.assertEqual([k["at"] for k in grade["curve"]], [0., 1.])
+            settings.append(grade)
+        self.assertEqual(settings[0], settings[1])
+        self.assertEqual(settings[1], settings[2])
+
     def test_cancel_leaves_original_and_no_partial_file(self):
         with patch("whole.analyze", return_value={}), \
                 patch("whole.subprocess.run", side_effect=SystemExit(143)), self.assertRaises(SystemExit):
-            whole.correct(self.source, 14., self.dest, "Trim", "hevc")
+            whole.correct(self.source, 14., self.dest, "Trim", "hevc", "automatic")
         self.assertEqual(list(self.root.iterdir()), [self.source])
         self.assertEqual(self.source.read_bytes(), b"original")
 

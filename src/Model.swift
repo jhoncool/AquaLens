@@ -36,12 +36,24 @@ func agentProcess(_ agent: AnalysisAgent) -> Process {
   return job
 }
 
-enum ColorLook: String {
-  case automatic, gentle, vivid
+enum ColorLook: String, CaseIterable {
+  case automatic, gentle, vivid, reefSoft, reefVivid
+
+  var isReef: Bool { self == .reefSoft || self == .reefVivid }
+
+  var label: String {
+    switch self {
+    case .automatic: return "Автоматически"
+    case .gentle: return "Мягче"
+    case .vivid: return "Насыщеннее"
+    case .reefSoft: return "Риф · мягкий"
+    case .reefVivid: return "Риф · красочный"
+    }
+  }
 }
 
 @MainActor final class Studio: ObservableObject {
-  @Published var colorLook: ColorLook = .automatic
+  @Published var colorLook: ColorLook = .reefVivid
   @Published var agent: AnalysisAgent = .qwen
   func chooseAgent(_ next: AnalysisAgent) {
     guard next != agent, !analyzing else { return }

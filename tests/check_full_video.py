@@ -61,7 +61,7 @@ def check(bundle):
                 dict(id=i, choice='C', actors=[], habitat="reef", habitatBox=rect, layers=[])
                 for i, rect in enumerate(halves, 1)]))
         with patch("whole.analyze", return_value=answer), patch("boards.ask", side_effect=decide):
-            whole.correct(source, 3., result, trim, "h264")
+            whole.correct(source, 3., result, trim, "h264", "automatic")
         assert inspect(ffmpeg, source) == inspect(ffmpeg, result)
         data = subprocess.check_output([ffmpeg, "-nostdin", "-v", "error", "-i", result,
                                         "-an", "-pix_fmt", "rgb24", "-f", "rawvideo", "-"])
@@ -73,6 +73,34 @@ def check(bundle):
         assert difference[21] > 1 and difference[69] < -1, difference[[21, 69]]
         assert max(abs(np.diff(difference[35:56]))) < 4, difference[35:56]
         print("mapped.mp4 · two timed masks · 90 frames · OK")
+
+        # The blue half sets the ambient cast. Check both the direction of
+        # the shift on a faint grid and the actual hue on distinct branches.
+        generate("-f", "lavfi", "-i",
+                 "color=c=0x00757c:s=480x270:r=30,drawgrid=w=8:h=8:c=0x049da4:t=3,"
+                 "drawbox=x=240:y=0:w=240:h=270:c=0x0079b0:t=fill",
+                 "-t", "1", "-an", "-c:v", "libx264", "reef.mp4")
+        def reef(source, look, width=480):
+            result = folder/(source.stem+"-"+look+".mp4")
+            with patch("whole.analyze", side_effect=AssertionError("unexpected model request")):
+                whole.correct(source, 1., result, trim, "h264", look)
+            assert inspect(ffmpeg, source) == inspect(ffmpeg, result)
+            data = subprocess.check_output([ffmpeg, "-nostdin", "-v", "error", "-i", result,
+                                            "-pix_fmt", "rgb24", "-f", "rawvideo", "-"])
+            return np.frombuffer(data, np.uint8).reshape(30, -1, width, 3)
+        source = folder/"reef.mp4"
+        delta = reef(source, "reefVivid").astype(np.float32) - reef(source, "reefSoft")
+        dr, dg, db = delta[:, :, 30:210].mean(axis=(0, 1, 2))
+        assert dr > 5 and dg > 0 and db < 0, (dr, dg, db)
+        assert np.abs(delta[:, :, 270:450]).mean() < 2, "Open water was tinted"
+        generate("-f", "lavfi", "-i",
+                 "color=c=0x00676b:s=960x540:r=30,drawgrid=w=14:h=14:c=0x029399:t=7,"
+                 "drawbox=x=480:y=0:w=480:h=540:c=0x0079b0:t=fill",
+                 "-t", "1", "-an", "-c:v", "libx264", "branches.mp4")
+        branches = reef(folder/"branches.mp4", "reefVivid", 960)
+        red, green, blue = branches[:, :, 30:450].mean(axis=(0, 1, 2))
+        assert min(red, green) > blue + 10 and abs(red - green) < 42, (red, green, blue)
+        print("reef.mp4 · texture and water · both local looks · OK")
 
 
 if __name__ == "__main__":

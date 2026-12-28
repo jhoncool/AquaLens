@@ -11,6 +11,7 @@ from boards import Session, array, integer
 from colorist import colorize
 from proofs import zones_for
 from reel import areas, report
+from survey import grade_for_interval, survey
 
 
 def mapped_windows(grade, duration):
@@ -65,20 +66,28 @@ def local_color(source, duration, trim, grade, look):
             for w in windows if (w['box'] or w['reef']) and w['grade'].get('amount', 0.) > 0.]
 
 
-def correct(source, duration, out, trim, codec, look="automatic"):
+def correct(source, duration, out, trim, codec, look="reefVivid"):
     source, out = Path(source), Path(out)
     if out.exists() or source.resolve() == out.resolve():
         raise ValueError("Файл назначения уже существует")
     report("Только цвет · Анализ освещения и воды")
-    grade = analyze(str(source), duration)
-    if look in ("gentle", "vivid"):
-        from colorist import alternatives
-        grade = alternatives(grade)[1 if look == "gentle" else 3]
-    grade.pop("stamp", None)
-    grade.pop("zones", None)
-    tracks = local_color(source, duration, trim, grade, look)
-    if tracks:
-        grade["tracks"] = tracks
+    if look in ("reefSoft", "reefVivid"):
+        # Both reef looks use the same continuous base. The renderer measures
+        # texture on every frame, without gaps or a second layer over the reef.
+        points, _ = survey(root/"video/bin/ffmpeg", str(source), duration, 1)
+        base = dict(amount=.97, warmth=.21, water=.12, contrast=.63, detail=.34, exposure=.015)
+        grade = grade_for_interval(points, 0., duration, base)
+        grade["reefLook"] = look
+    else:
+        grade = analyze(str(source), duration)
+        if look in ("gentle", "vivid"):
+            from colorist import alternatives
+            grade = alternatives(grade)[1 if look == "gentle" else 3]
+        grade.pop("stamp", None)
+        grade.pop("zones", None)
+        tracks = local_color(source, duration, trim, grade, look)
+        if tracks:
+            grade["tracks"] = tracks
     report("Только цвет · Подготовка экспорта")
     # Экспортируем картинку в исходном размере. Если дорожка совместима с MP4,
     # переносим её без перекодирования. Для PCM из MOV предусмотрен AAC.

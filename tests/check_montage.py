@@ -24,7 +24,7 @@ def check(bundle):
 
     trim = bundle / 'Contents/MacOS/Trim'
     ffmpeg = director.root / 'video/bin/ffmpeg'
-    options = dict(calm=True, seconds=10, prompt='', zones=True, grade=True, adaptive=True,
+    options = dict(reefLook='reefVivid', calm=True, seconds=10, prompt='', zones=True, grade=True, adaptive=True,
                    stamp='keep', codec='h264')
     with tempfile.TemporaryDirectory(prefix='aqualens-edit-') as directory:
         folder = Path(directory)

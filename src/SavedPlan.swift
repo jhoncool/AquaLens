@@ -76,6 +76,7 @@ extension ReelProposal.Cut {
       ["single", "school", "reef", "water"].contains(focus),
       ["warm", "cool", "neutral"].contains(accent ?? "neutral"), title.count <= 100,
       grade.light?.valid != false, (actors?.count ?? 0) <= 3,
+      (grade.corals ?? []).count <= 2, grade.corals?.allSatisfy(\.valid) != false,
       ColorPart.valid(layers, actors: actors?.count ?? 0, reef: reef, habitat: habitat),
       [event, subject, look].compactMap({ $0 }).allSatisfy({ $0.count <= 100 }),
       (0...100).contains(confidence ?? 0), (conditions?.count ?? 0) <= 4,
@@ -103,6 +104,7 @@ extension ReelProposal.Cut {
       var time = -1.0
       for key in curve {
         guard key.light?.valid != false, key.at > time, key.at >= start - 1,
+          (key.corals ?? []).count <= 2, key.corals?.allSatisfy(\.valid) != false,
           key.at <= start + span + 1,
           (0...3).contains(key.scale),
           [key.exposure, key.contrast, key.detail, key.warmth, key.water].allSatisfy({

@@ -11,7 +11,7 @@ import Foundation
     for file in files { try Data([1, 2, 3]).write(to: file) }
     // Импорт из Finder и из диалога всегда остаётся на главном экране.
     let picker = Studio()
-    precondition(picker.agent == .qwen && picker.colorLook == .automatic && !picker.limitAgent)
+    precondition(picker.agent == .qwen && picker.colorLook == .reefVivid && !picker.limitAgent)
     picker.openFiles([])
     picker.openFiles([files[0]])
     precondition(picker.reelFiles == [files[0]] && !picker.editingReel && !picker.analyzing)
@@ -65,11 +65,16 @@ import Foundation
       GradeKey(
         at: 1, scale: 1, warmth: 0.12, water: 0, contrast: 0, detail: 0, exposure: 0, cut: false)
     ]
-    var cut = ReelProposal.Cut(
-      source: 1, frames: 180, center: 3, start: 1, span: 6,
-      title: "Черепаха", focus: "single", accent: "warm", box: [0.1, 0.2, 0.5, 0.9], reef: [],
-      thumbnail: thumbnail, photo: false, grade: grade)
-    let legacy = ReelProposal(summary: "На рифе", ending: "fade", sound: false, shots: [cut])
+    func scene(_ grade: Grade) -> ReelProposal.Cut {
+      ReelProposal.Cut(
+        source: 1, frames: 180, center: 3, start: 1, span: 6,
+        title: "Черепаха", focus: "single", accent: "warm", box: [0.1, 0.2, 0.5, 0.9], reef: [],
+        thumbnail: thumbnail, photo: false, grade: grade)
+    }
+    let legacy = ReelProposal(summary: "На рифе", ending: "fade", sound: false, shots: [scene(grade)])
+    let coral = CoralPatch(id: 1, outline: [-0.1, 0.2, 0.3, 0.2, 0.2, 0.4], strength: 0.8)
+    grade.curve?[0].corals = [coral]
+    var cut = scene(grade)
     let primary = Actor(
       name: "Рыба", box: cut.box, palette: "amber", accent: "warm", confidence: 85, strength: 0.72)
     let secondary = Actor(
@@ -97,6 +102,15 @@ import Foundation
         DirectorReport.Step(stage: "Этап \($0)", detail: "Готово", calls: 1, seconds: 0.3)
       }, note: "Спокойный финал", changes: [], warnings: [])
     var options = ReelOptions()
+    precondition(options.reefLook == .reefVivid)
+    precondition(options.previewGrade(cut, result: true).reefLook == .reefVivid)
+    precondition(options.previewGrade(cut, result: false).reefLook == nil)
+    var wreck = cut
+    wreck.habitat = "wreck"
+    precondition(options.previewGrade(wreck, result: true).reefLook == nil)
+    options.zones = false
+    precondition(options.previewGrade(cut, result: true).reefLook == nil)
+    options.zones = true
     options.prompt = "Спокойный план"
     options.reefPower = 0.2
     let doc = try SavedPlan(files: files, options: options, proposal: plan)
@@ -104,8 +118,12 @@ import Foundation
     let first = try SavedPlan(files: files, options: options, proposal: legacy)
     var v1 = try JSONSerialization.jsonObject(with: JSONEncoder().encode(first)) as! [String: Any]
     v1["version"] = 1
+    var oldOptions = v1["options"] as! [String: Any]
+    oldOptions.removeValue(forKey: "reefLook")
+    v1["options"] = oldOptions
     try JSONSerialization.data(withJSONObject: v1).write(to: url)
     let old = try SavedPlan.read(url)
+    precondition(old.options.reefLook == nil)
     precondition(old.version == 1 && old.proposal.shots[0].actors == nil)
     let data = try JSONEncoder().encode(doc)
     precondition(!String(decoding: data, as: UTF8.self).contains(folder.lastPathComponent))
@@ -118,6 +136,8 @@ import Foundation
     precondition(copy.match(files.reversed()) == files)
     precondition(copy.match([files[0]]) == nil)
     precondition(copy.proposal.shots[0].grade == grade)
+    let restored = copy.options.previewGrade(copy.proposal.shots[0], result: true)
+    precondition(restored.resolved(at: 1).corals == [coral])
     precondition(copy.proposal.shots[0].accent == "warm")
     // Длинная поездка. Сохраняются и сцены после 30-й, и замечания к ним.
     var trip = plan
@@ -142,13 +162,17 @@ import Foundation
     var proposal = malformed["proposal"] as! [String: Any]
     let shots = proposal["shots"] as! [[String: Any]]
     var badGrade = shots[0]["grade"] as! [String: Any]
+    var badTrack = badGrade
+    var curve = badTrack["curve"] as! [[String: Any]]
+    curve[0]["corals"] = [["id": 1, "outline": [0, 1, 0, 1, 0], "strength": 0.8]]
+    badTrack["curve"] = curve
     badGrade["light"] = ["green": 1.6, "dim": 0.2, "spot": 0.0, "haze": 0.1]
     let actors = shots[0]["actors"] as! [[String: Any]]
     let key = (shots[0]["layers"] as! [[String: Any]])[0]
     for (key, value) in [
       ("frames", Int.max as Any), ("span", 600), ("source", -1), ("start", 6),
       ("box", [0, 0, 2, 2]), ("thumbnail", "AA=="), ("actors", actors + actors),
-      ("grade", badGrade), ("confidence", 101),
+      ("grade", badGrade), ("grade", badTrack), ("confidence", 101),
       ("habitat", "invalid"), ("layers", [key, key, key, key]),
       ("layers", [key.merging(["owner": 3]) { _, new in new }]),
       ("layers", [key.merging(["rgb": [1, 0, 2]]) { _, new in new }]),

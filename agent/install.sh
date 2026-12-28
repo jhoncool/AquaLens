@@ -23,7 +23,8 @@ if [[ ! -x llm/bin/python ]]; then
 fi
 uv pip install --python llm/bin/python \
     'https://github.com/jundot/omlx/releases/download/v0.8.9/omlx-0.8.9-cp312-cp312-macosx_15_0_universal2.whl' \
-    'numpy==2.3.5' 'pillow==13.0.0' 'huggingface-hub==2.8.0' 'imageio-ffmpeg==0.8.2'
+    'numpy==2.3.5' 'pillow==13.0.0' 'opencv-python==5.1.0.95' \
+    'huggingface-hub==2.8.0' 'imageio-ffmpeg==0.8.2'
 ln -sfn "$(llm/bin/python -c 'import imageio_ffmpeg; print(imageio_ffmpeg.get_ffmpeg_exe())')" video/bin/ffmpeg
 video/bin/ffmpeg -version | sed -n "1p"
 llm/bin/python start.py --install

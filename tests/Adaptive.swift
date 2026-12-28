@@ -27,6 +27,24 @@ import Foundation
     precondition(copy.resolved(at: 17.999).amount == 1)
     precondition(copy.resolved(at: 18).exposure == -0.4)
     precondition(copy.resolved(at: 31) == copy.resolved(at: 18))
+    let path = [0.25, 0.1, 0.5, 0.1, 0.5, 0.9, 0.25, 0.9]
+    let patch = CoralPatch(id: 2, outline: path, strength: 1)
+    let moved = CoralPatch(id: 2, outline: path.map { $0 + 0.25 }, strength: 0.5)
+    let nextPatch = CoralPatch(id: 3, outline: path, strength: 1)
+    var tracked = copy
+    tracked.reefLook = .reefVivid
+    tracked.curve?[0].corals = [patch]
+    tracked.curve?[1].corals = [moved]
+    tracked.curve?[2].corals = [nextPatch]
+    let midway = tracked.resolved(at: 13).corals!
+    precondition(midway.count == 1 && midway[0].strength == 0.75 && midway[0].outline[0] == 0.375)
+    precondition(tracked.resolved(at: 17.99).corals == [moved])
+    precondition(tracked.resolved(at: 18).corals == [nextPatch])
+    let fade = CoralPatch.interpolate([moved], [nextPatch], 0.5)!
+    precondition(fade.map(\.outline) == [moved.outline, nextPatch.outline])
+    precondition(fade.map(\.strength) == [0.25, 0.5])
+    precondition(CoralPatch.interpolate([patch], nil, 0.75)?.first?.strength == 0.25)
+    precondition(CoralPatch.interpolate(nil, [patch], 0.25)?.first?.strength == 0.25)
     precondition(middle.light == SceneLight(green: 0.5, dim: 0.5, spot: 0.5, haze: 0.1))
     precondition(copy.resolved(at: 17.999).light == difficult)
     precondition(copy.resolved(at: 18).light == .clear)
@@ -198,6 +216,103 @@ import Foundation
       format: .RGBA8, colorSpace: engine.space)
     let evidence = pixel(ReefBalance.map(branches)!)
     precondition(evidence[0] > 32 && evidence[1] > 32, "Не найдены тени и светлые ветви")
+    // Hold mean colour constant and vary only gradient directions.
+    func pattern(_ delta: Int, stripes: Bool = false, level: Int = 125, red: Int = 2) -> CIImage {
+      var bytes = [UInt8]()
+      for row in 0..<64 {
+        for x in 0..<960 {
+          let high = (x / 7 + (stripes ? 0 : row / 7)) % 2 == 0
+          let g = level + (high ? 22 : -22)
+          bytes += [UInt8(red), UInt8(g), UInt8(g + delta), 255]
+        }
+      }
+      return CIImage(
+        bitmapData: Data(bytes), bytesPerRow: 960 * 4, size: area.size,
+        format: .RGBA8, colorSpace: engine.space)
+    }
+    var vivid = school
+    vivid.reefLook = .reefVivid
+    var soft = school
+    soft.reefLook = .reefSoft
+    let goldReef = pattern(2), coolReef = pattern(16)
+    let warmBase = read(engine.filter(goldReef, school), 402)
+    let softGold = read(engine.filter(goldReef, soft), 402)
+    let vividGold = read(engine.filter(goldReef, vivid), 402)
+    let coolGold = read(engine.filter(coolReef, vivid), 402)
+    let coolBase = read(engine.filter(coolReef, school), 402)
+    precondition(softGold[0] > warmBase[0] && vividGold[0] > softGold[0])
+    precondition(vividGold[2] < warmBase[2] - 15)
+    precondition(vividGold[1] > warmBase[1] + 10, "Оранжевый вместо золотистого")
+    var selected = vivid
+    selected.corals = [patch]
+    let textured = pattern(12, level: 106, red: 25)
+    let accent = read(engine.filter(textured, selected), 409)
+    precondition(accent[0] > accent[1] + 42, "Нет тёплого акцента на ветвях \(accent)")
+    precondition(read(engine.filter(textured, selected), 642) == read(engine.filter(textured, vivid), 642))
+    let striped = pattern(12, stripes: true, level: 106, red: 25)
+    precondition(read(engine.filter(striped, selected), 402) == read(engine.filter(striped, school), 402))
+    selected.reefLook = .reefSoft
+    precondition(read(engine.filter(textured, selected), 402) == read(engine.filter(textured, soft), 402))
+    var film = vivid
+    film.reefPower = 0.4
+    precondition(read(engine.filter(goldReef, film), 402) == vividGold)
+    film.reefPower = 0
+    precondition(read(engine.filter(goldReef, film), 402) == warmBase)
+    // Changing only B/G within the same colony must never inject pink.
+    precondition(coolGold[0] > coolBase[0] + 15 && coolGold[1] > coolGold[2] + 15)
+    for delta in stride(from: -8, through: 16, by: 4) {
+      let sample = read(engine.filter(pattern(delta), vivid), 402)
+      precondition(sample[1] > sample[2] + 10 && abs(sample[0] - sample[1]) < 42)
+    }
+    let crimson = pattern(-13, level: 101, red: 187)
+    let lime = pattern(-88, level: 162, red: 68)
+    let azure = pattern(106, level: 106, red: 24)
+    for (channel, image) in [crimson, lime, azure].enumerated() {
+      let old = read(engine.filter(image, school), 402)
+      let new = read(engine.filter(image, vivid), 402)
+      precondition(new[channel] > old[channel] + 5 && new[channel] == new.prefix(3).max())
+    }
+    // In clear water, boost measured hues but do not infer gold.
+    var clear = vivid
+    clear.light?.blue = 0
+    var clearBase = clear
+    clearBase.reefLook = nil
+    precondition(read(engine.filter(goldReef, clear), 402) == read(engine.filter(goldReef, clearBase), 402))
+    precondition(read(engine.filter(crimson, clear), 402)[0] > read(engine.filter(crimson, clearBase), 402)[0] + 5)
+    let touching = crimson.cropped(to: CGRect(x: 0, y: 0, width: 480, height: 64))
+      .composited(over: azure)
+    for (channel, x) in [(0, 402), (2, 542)] {
+      let old = read(engine.filter(touching, school), x)
+      let new = read(engine.filter(touching, vivid), x)
+      precondition(new[channel] > old[channel] + 5 && new[channel] == new.prefix(3).max())
+    }
+    // A single outlier inside a connected patch follows the majority.
+    let r: [UInt8] = [255, 0, 0, 255], b: [UInt8] = [0, 0, 255, 255]
+    let gap: [UInt8] = [0, 0, 0, 255]
+    let cells = [r, r, r, r, gap, b, b, b, b, r, b, r, r, gap, b, b, b, b]
+    let regions = Engine.regionMap(cells.flatMap { $0 }, width: 9)
+    precondition(regions[10*4] > 200 && regions[10*4+2] == 0)
+    precondition(regions[5*4+2] == 255 && regions[4*4] == 0)
+    let noise = Engine.regionMap((r + gap + gap + r), width: 2)
+    precondition(noise[0] == 0 && noise[12] == 0)
+    let mixed = Engine.regionMap(Array(repeating: r+b, count: 5).flatMap { $0 }, width: 5)
+    precondition(mixed[0] == 0 && mixed[6] == 0)
+    let neighbours = Engine.regionMap(Array(repeating: [r, r, b, b], count: 4).flatMap { $0 }.flatMap { $0 }, width: 4)
+    precondition(neighbours[4] == 255 && neighbours[6] == 0)
+    precondition(neighbours[8] == 0 && neighbours[10] == 255)
+    let lowRed: [UInt8] = [110, 0, 0, 255]
+    let uncertain = Engine.regionMap(Array(repeating: lowRed, count: 8).flatMap { $0 }, width: 4)
+    precondition(uncertain[0] == 0)
+    for (index, scene) in [waterSide, silhouette, pattern(5, stripes: true), pattern(62),
+                  pattern(9, level: 222), pattern(8, level: 42)].enumerated() {
+      for x in [402, 479, 481] {
+        let a = read(engine.filter(scene, vivid), x), b = read(engine.filter(scene, school), x)
+        precondition(a == b, "Sample \(index), x \(x) \(a) vs \(b)")
+      }
+    }
+    precondition(read(engine.filter(goldReef, vivid, 0.5), 402) == read(goldReef, 402))
+    vivid.amount = 0
+    precondition(read(engine.filter(goldReef, vivid), 402) == read(goldReef, 402))
     print("Проверены границы, свет, интерполяция и раздельные маски Core Image.")
   }
 }

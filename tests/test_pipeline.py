@@ -178,6 +178,23 @@ class GradingTests(unittest.TestCase):
             self.assertEqual(s["look"], "Сбалансированный")
             self.assertEqual(s["grade"]["amount"], BASE["amount"])
 
+    def test_montage_reef_look_replaces_only_the_reef_tint(self):
+        s = shot()
+        s.update(habitat="reef", reef=[0., .6, 1., 1.])
+        opts = dict(reefLook="reefVivid", reefPower=.27, subjectPower=.65)
+        grade = export_grade(s, opts)
+        self.assertEqual((grade["reefLook"], grade["reefPower"]), ("reefVivid", .27))
+        zones = zones_for(s, opts)
+        self.assertEqual((zones["reefPower"], zones["subjectPower"]), (0., .65))
+        self.assertEqual(zones["actors"], s["actors"])
+        self.assertNotIn("reefLook", s["grade"])
+        self.assertNotIn("reefLook", export_grade(s, dict(opts, zones=False)))
+        self.assertNotIn("reefLook", export_grade(s, {}))
+        self.assertEqual(zones_for(s, {})["reefPower"], .40)
+        s["habitat"] = "wreck"
+        self.assertNotIn("reefLook", export_grade(s, opts))
+        self.assertEqual(zones_for(s, opts)["reefPower"], .27)
+
     def test_grade_switches_leave_plan_intact(self):
         s = shot()
         s["grade"]["curve"] = [dict(at=4., scale=.5)]

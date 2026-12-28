@@ -9,6 +9,8 @@ import tempfile
 import numpy as np
 from PIL import Image
 
+import corals
+
 # OpenCV есть не у всех установок агента. Без него остаётся фазовая корреляция.
 try:
     import cv2
@@ -29,6 +31,7 @@ class Probe:
     cut: bool = False
     activity: float = 0.  # локальные изменения на фоне движения камеры
     light: tuple = (0., 0., 0., 0.)  # зелёная вода, темнота, пятно света, взвесь
+    corals: list | None = None
 
 
 def conditions(r, g, b, sharpness):
@@ -75,13 +78,18 @@ def camera_shift(a, b):
     return math.hypot(min(x, w-x), min(y, h-y))/w if corr[y, x] > .055 else 0.
 
 
-def measure(frame, previous):
+def picture_bounds(frame):
+    """Общая система координат для цвета и движения, без полей миниатюры."""
+    ys, xs = np.nonzero(np.any(frame > 3, axis=2))
+    if not len(ys):
+        return 0, 0, frame.shape[1], frame.shape[0]
+    return int(xs.min()), int(ys.min()), int(xs.max()+1), int(ys.max()+1)
+
+
+def measure(frame, previous, bounds=None):
     # Учитываем только изображение без полей и полосы даты. Нули внутри кадра сохраняем.
-    active = np.any(frame > 3, axis=2)
-    ys, xs = np.nonzero(active)
-    area = frame
-    if len(ys):
-        area = frame[ys.min():ys.max()+1, xs.min():xs.max()+1]
+    left, top, right, bottom = bounds or picture_bounds(frame)
+    area = frame[top:bottom, left:right]
     area = area[:max(1, int(.94 * len(area)))]
     r, g, b = area[::2, ::2].astype(np.float32).transpose(2, 0, 1)
     signal = g > 25
@@ -156,7 +164,7 @@ def survey(ffmpeg, file, duration, count, calm=True, sequences=None):
            "-threads", "5", "-i", file, "-map", "0:v:0", "-an", "-vf", vf,
            "-fps_mode", "passthrough", "-c:v", "rawvideo", "-threads", "1", "-f", "rawvideo", "-"]
     previous = None
-    points, offsets = [], []
+    points, offsets, detections, bounds = [], [], [], []
     # Малые JPEG во временном файле освобождают память для локальной модели.
     with tempfile.TemporaryFile() as log, tempfile.TemporaryFile() as spool:
         proc = sp.Popen(cmd, stdout=sp.PIPE, stderr=log)
@@ -168,8 +176,12 @@ def survey(ffmpeg, file, duration, count, calm=True, sequences=None):
                 if len(buf) != W*H*3:
                     raise ValueError("Получена неполная проба видео")
                 frame = np.frombuffer(buf, np.uint8).reshape(H, W, 3)
-                point, previous = measure(frame, previous)
+                bounds.append(picture_bounds(frame))
+                point, previous = measure(frame, previous, bounds[-1])
                 points.append(point)
+                ambient = blue_excess(point.color) > .06 and point.light[1] < .6 and point.light[2] < .26
+                left, top, right, bottom = bounds[-1]
+                detections.append(corals.candidates(frame[top:bottom, left:right], cv2) if ambient else [])
                 offsets.append(spool.tell())
                 Image.fromarray(frame).save(spool, format="JPEG", quality=91)
             if proc.wait(timeout=15) or not points:
@@ -197,6 +209,11 @@ def survey(ffmpeg, file, duration, count, calm=True, sequences=None):
             end = offsets[i+1] if i+1 < len(points) else None
             jpg = spool.read(end-offsets[i] if end else -1)
             return Image.open(BytesIO(jpg)).convert('RGB')
+
+        if any(detections):
+            def luminance(i):
+                return np.asarray(read(i).crop(bounds[i]).convert("L"))
+            corals.follow(points, detections, luminance, cv2)
 
         picks = []
         for i in candidate_indices(points, count, calm, actions=sequences is not None):
@@ -334,17 +351,24 @@ def grade_for_interval(points, start, span, original):
     def light(row):
         return dict(zip(LIGHT_FIELDS, map(float, np.round(row[6:], 4))))
     base["light"] = light(mid)
+    base.pop("corals", None)
     if len(soft) < 2 or mid[0]<.002:
+        if len(selected) == 1 and selected[0].corals:
+            base["corals"] = selected[0].corals
         return base
-    # Для длинной записи ограничиваем объём ответа Swift. Всегда сохраняем границы.
+    # Прореживаем только освещение. Для движения нужны все замеры и по
+    # одной пустой пробе с обеих сторон, иначе маска растянется на соседние кадры.
     stride = max(1, math.ceil(len(selected)/900))
     keys = []
     for i, (p, v) in enumerate(zip(selected, soft)):
-        if i%stride and i+1<len(selected) and not p.cut and not selected[i+1].cut:
+        if (i%stride and i+1 < len(selected) and not p.cut and not selected[i+1].cut
+                and not (selected[i-1].corals or p.corals or selected[i+1].corals)):
             continue
         # Сила масштабируется, поэтому нулевая позиция ползунка всегда отключает базу.
         deltas = {k: round(float(x), 5) for k, x in zip(COLOR_FIELDS[1:], (v-mid)[1:])}
         keys.append(dict(at=round(p.at, 6), cut=p.cut, light=light(v),
                          scale=round(float(v[0]/mid[0]), 5), **deltas))
+        if p.corals:
+            keys[-1]["corals"] = p.corals
     base['curve'] = keys
     return base

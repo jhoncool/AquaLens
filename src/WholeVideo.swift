@@ -33,11 +33,12 @@ extension Studio {
     }
     guard let first = reelFiles.first else { return }
     let codec = hevc ? "HEVC" : "H.264"
+    let mode = colorLook.isReef ? "\(colorLook.label) · на Mac" : agent.label
     if reelFiles.count == 1 {
       let save = NSSavePanel()
       save.title = "Только цвет"
       save.message =
-        "\(agent.label). Сохраним «\(first.lastPathComponent)» целиком, с исходным размером кадра, звуком и датой в кадре. Сжатие \(codec)."
+        "\(mode). Сохраним «\(first.lastPathComponent)» целиком, с исходным размером кадра, звуком и датой в кадре. Сжатие \(codec)."
       save.allowedContentTypes = [.mpeg4Movie]
       save.nameFieldStringValue = first.deletingPathExtension().lastPathComponent + "-Color.mp4"
       save.prompt = "Сохранить копию"
@@ -47,7 +48,7 @@ extension Studio {
       let panel = NSOpenPanel()
       panel.title = "Только цвет · папка для копий"
       panel.message =
-        "\(agent.label). Сохраним видео целиком, по одному MP4 на каждый исходник. Файлов в очереди — \(reelFiles.count). Сжатие \(codec)."
+        "\(mode). Сохраним видео целиком, по одному MP4 на каждый исходник. Файлов в очереди — \(reelFiles.count). Сжатие \(codec)."
       panel.canChooseFiles = false
       panel.canChooseDirectories = true
       panel.canCreateDirectories = true
@@ -121,6 +122,8 @@ extension Studio {
     }
     let tmp = temporaryMovie(item.target)
     let job = agentProcess(agent)
+    let troubleshooting = colorLook.isReef
+      ? "Проверь установку Python и FFmpeg в папке агента." : agent.troubleshooting
     let pipe = progressPipe(for: job)
     let trim = Bundle.main.executableURL!.deletingLastPathComponent().appendingPathComponent("Trim")
     let script = Bundle.main.resourceURL!.appendingPathComponent("whole.py")
@@ -140,7 +143,7 @@ extension Studio {
         guard let self, self.finishAgent() else { return }
         guard proc.terminationStatus == 0, item.version == SourceVersion(source) else {
           self.error =
-            "Не удалось обработать «\(source.lastPathComponent)». Проверь видео и доступ к папке. \(self.agent.troubleshooting)"
+            "Не удалось обработать «\(source.lastPathComponent)». Проверь видео и доступ к папке. \(troubleshooting)"
           return
         }
         do {

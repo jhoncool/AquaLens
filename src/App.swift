@@ -107,9 +107,9 @@ struct Home: View {
           Text("GPT-6.3 Astra · Codex CLI").tag(AnalysisAgent.astra)
         }.pickerStyle(.menu)
         Picker("Только цвет", selection: $s.colorLook) {
-          Text("Автоматически").tag(ColorLook.automatic)
-          Text("Мягче").tag(ColorLook.gentle)
-          Text("Насыщеннее").tag(ColorLook.vivid)
+          ForEach(ColorLook.allCases, id: \.self) { look in
+            Text(look.label).tag(look)
+          }
         }.pickerStyle(.menu)
         Picker("Сжатие MP4", selection: $s.hevc) {
           Text("HEVC · компактно").tag(true)
@@ -184,7 +184,7 @@ struct Home: View {
     HStack(alignment: .top, spacing: 16) {
       ModeButton(
         title: "Только цвет", symbol: "wand.and.stars",
-        detail: "Улучшить цвет. Сохранить каждое видео целиком с исходным звуком.",
+        detail: "\(s.colorLook.label). Сохранить каждое видео целиком с исходным звуком.",
         accent: aqua, action: s.onlyColor)
       ModeButton(
         title: "Автомонтаж", symbol: "scissors",

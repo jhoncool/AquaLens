@@ -18,6 +18,17 @@ struct ReelOptions: Codable, Equatable {
   var adaptive = true
   var subjectPower = 0.85
   var reefPower = 0.40
+  // Missing in older saved plans, which keep their original tracked correction.
+  var reefLook: Grade.ReefLook? = .reefVivid
+
+  func previewGrade(_ cut: ReelProposal.Cut, result: Bool) -> Grade {
+    var value = cut.grade
+    if !grade { value.amount = 0 }
+    if !adaptive { value.curve = nil }
+    value.reefLook = result && grade && zones && cut.habitat != "wreck" ? reefLook : nil
+    value.reefPower = value.reefLook == nil ? nil : reefPower
+    return value
+  }
 }
 
 struct ReelProposal: Codable {
@@ -317,7 +328,12 @@ struct MontageSheet: View {
         }.frame(width: 342)
       }.frame(height: 413, alignment: .top)
       Divider()
-      HStack(spacing: 28) {
+      HStack(spacing: 18) {
+        Picker("Риф", selection: $s.reel.reefLook) {
+          Text("Красочный").tag(Grade.ReefLook?.some(.reefVivid))
+          Text("Мягкий").tag(Grade.ReefLook?.some(.reefSoft))
+          Text("По плану").tag(Grade.ReefLook?.none)
+        }.help("Палитра рифа во всём фильме. «По плану» оставляет локальные акценты агента.")
         StampPicker(s: s)
         Picker("Сжатие", selection: $s.hevc) {
           Text("HEVC · компактно").tag(true)
