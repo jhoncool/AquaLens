@@ -2,6 +2,51 @@ import AppKit
 import Foundation
 
 @main struct PlanTests {
+  @MainActor static func verifyMontageOutput(_ folder: URL, _ s: Studio) throws {
+    let name = "Риф #1 & 2.mp4"
+    let dest = folder.appendingPathComponent(name)
+    let original = folder.appendingPathComponent("result.json")
+    try Data([7]).write(to: original)
+    let first = try MontageOutput(destination: dest, automatic: false, launchResolve: true)
+    let second = try MontageOutput(destination: dest, automatic: false, launchResolve: false)
+    precondition(first.mode == "auto" && second.mode == "auto-quiet")
+    precondition(first.manualName == name && second.manualName == name)
+    precondition(first.directory != second.directory && first.directory.path != folder.path)
+    precondition(first.movie.deletingLastPathComponent() == first.directory)
+    for launch in [true, false] {
+      let auto = try MontageOutput(
+        destination: folder.appendingPathComponent("AquaLens.mp4"), automatic: true,
+        launchResolve: launch)
+      precondition(auto.mode == (launch ? first.mode : second.mode))
+      precondition(auto.directory.path == folder.path && auto.manualName == nil)
+    }
+    // Simulate an existing MP4. No changes until the verified movie is committed.
+    try Data([9]).write(to: dest)
+    try Data([1]).write(to: first.movie)
+    precondition((try? Data(contentsOf: dest)) == Data([9]))
+    try commitMovie(first.movie, dest)
+    precondition((try? Data(contentsOf: dest)) == Data([1]))
+    precondition(!FileManager.default.fileExists(atPath: first.movie.path))
+    let html = first.directory.appendingPathComponent("AquaLens-Color.html")
+    try Data([3]).write(to: html)
+    let result = first.directory.appendingPathComponent("result.json")
+    try Data(#"{"engine":"Resolve","choices":["A","C","E"],"report":true}"#.utf8).write(to: result)
+    s.outputs = [dest]
+    s.readMontageResult(in: first.directory)
+    precondition(s.colorReport == html && s.finishStatus.contains("DaVinci Resolve"))
+    precondition(s.finishStatus.contains("AquaLens — 1") && s.finishStatus.contains("Resolve — 2"))
+    let fallback = #"{"engine":"AquaLens","explanation":"Нет доступа","fallback":"Accessibility permission unavailable","report":true}"#
+    try Data(fallback.utf8).write(to: second.directory.appendingPathComponent("result.json"))
+    s.readMontageResult(in: second.directory)
+    precondition(s.needsResolveAccess && s.finishStatus.contains("Нет доступа") && s.colorReport == nil)
+    precondition(!s.finishStatus.contains("DaVinci"))
+    s.readMontageResult(in: folder)
+    precondition(s.finishStatus.contains("Нет данных") && s.colorReport == nil)
+    precondition((try? Data(contentsOf: original)) == Data([7]))
+    s.outputs = []
+    precondition(s.finishStatus.isEmpty && s.colorReport == nil)
+  }
+
   @MainActor static func main() throws {
     let fm = FileManager.default
     let folder = fm.temporaryDirectory.appendingPathComponent(UUID().uuidString)
@@ -17,6 +62,7 @@ import Foundation
     precondition(AutoEdition.canLaunchResolve(arguments: ["--batch", "--launch-resolve"], saved: false))
     precondition(!AutoEdition.canLaunchResolve(
       arguments: ["--batch", "--launch-resolve", "--quiet"], saved: true))
+    try verifyMontageOutput(folder, picker)
     precondition(picker.agent == .qwen && picker.colorLook == .reefVivid && !picker.limitAgent)
     picker.openFiles([])
     picker.openFiles([files[0]])

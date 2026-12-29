@@ -2,6 +2,59 @@ import AVFoundation
 import SwiftUI
 import UniformTypeIdentifiers
 
+// Automatic imports already own a new directory. Never let the finishing tools
+// write their fixed filenames into a directory chosen in the save panel.
+struct MontageOutput {
+  let directory: URL
+  let movie: URL
+  let manualName: String?
+  let mode: String
+
+  init(destination: URL, automatic: Bool, launchResolve: Bool) throws {
+    mode = launchResolve ? "auto" : "auto-quiet"
+    let parent = destination.deletingLastPathComponent()
+    manualName = automatic ? nil : destination.lastPathComponent
+    if automatic {
+      directory = parent
+    } else {
+      let stem = destination.deletingPathExtension().lastPathComponent
+      let name = stem.utf8.count <= 190 ? stem + " · AquaLens" : "AquaLens"
+      var number = 1
+      while true {
+        let folder = parent.appendingPathComponent(
+          number == 1 ? name : "\(name) \(number)", isDirectory: true)
+        do {
+          try FileManager.default.createDirectory(
+            at: folder, withIntermediateDirectories: false, attributes: [.posixPermissions: 0o700])
+          directory = folder
+          break
+        } catch CocoaError.fileWriteFileExists {
+          number += 1
+        }
+      }
+    }
+    movie = temporaryMovie(directory.appendingPathComponent(destination.lastPathComponent))
+  }
+}
+
+private struct MontageResult: Decodable {
+  let engine: String
+  let choices: [String]?
+  let report: Bool?
+  let explanation: String?
+  let fallback: String?
+
+  var status: String {
+    if engine == "Resolve" {
+      guard let choices, !choices.isEmpty else { return "Экспорт в DaVinci Resolve" }
+      let base = choices.filter { $0 == "A" }.count
+      return "Экспорт в DaVinci Resolve · Сцен с цветом AquaLens — \(base), с обработкой Resolve — \(choices.count - base)"
+    }
+    guard engine == "AquaLens" else { return "Нет данных о способе экспорта" }
+    return ["Экспорт в AquaLens", explanation].compactMap { $0 }.joined(separator: " · ")
+  }
+}
+
 struct ReelOptions: Codable, Equatable {
   var seconds = 30
   var clip = 5
@@ -417,10 +470,12 @@ extension Studio {
     save.title = "Куда сохранить монтаж"
     save.allowedContentTypes = [.mpeg4Movie]
     save.nameFieldStringValue = "AquaLens-Highlights.mp4"
-    save.message =
-      proposal == nil
-      ? "\(agent.label). Агент выберет лучшие моменты, проверит черновик и сохранит готовый фильм. Скорость видео останется 1×."
-      : "Фильм будет собран по готовому плану без повторного анализа."
+    let plan = proposal == nil
+      ? "\(agent.label). Агент выберет лучшие моменты." : "Сцены и их порядок взяты из готового плана."
+    let finish = proposal != nil && !reel.grade ? "Цвет выключен."
+      : (launchResolve ? "AquaLens попробует подключить DaVinci Resolve и сравнит цвет по сценам."
+                       : "AquaLens сравнит цвет по сценам без запуска Resolve.")
+    save.message = "\(plan) \(finish) Рядом с фильмом появится папка с планом и материалами монтажа."
     save.prompt = proposal == nil ? "Начать монтаж" : "Сохранить фильм"
     return save.runModal() == .OK ? save.url : nil
   }
@@ -465,6 +520,23 @@ extension Studio {
     outputs = []
     expectedOutputs = 1
     runMontage(preparing: proposal == nil, destination: destination, automatic: automatic)
+  }
+
+  func readMontageResult(in directory: URL) {
+    let result = directory.appendingPathComponent("result.json")
+    colorReport = nil
+    guard let data = try? Data(contentsOf: result),
+      let summary = try? JSONDecoder().decode(MontageResult.self, from: data)
+    else {
+      finishStatus = "Нет данных о способе экспорта"
+      return
+    }
+    finishStatus = summary.status
+    if summary.fallback == "Accessibility permission unavailable" { needsResolveAccess = true }
+    let report = directory.appendingPathComponent("AquaLens-Color.html")
+    if summary.report == true, FileManager.default.isReadableFile(atPath: report.path) {
+      colorReport = report
+    }
   }
 
   private func validRequest() -> Bool {
@@ -514,11 +586,29 @@ extension Studio {
       ])
     }
     let tmp: URL
+    let output: MontageOutput?
     if preparing {
+      output = nil
       tmp = FileManager.default.temporaryDirectory.appendingPathComponent(
         "aqualens-\(UUID().uuidString).json")
-    } else if let destination {
-      tmp = temporaryMovie(destination)
+    } else if let destination, let plan {
+      do {
+        let target = try MontageOutput(
+          destination: destination, automatic: automatic, launchResolve: launchResolve)
+        output = target
+        tmp = target.movie
+        // The editable cut remains available even after an interrupted render.
+        // An optional sidecar must never block the movie.
+        do {
+          let path = target.directory.appendingPathComponent("AquaLens-Plan.json")
+          try JSONEncoder().encode(planDocument(plan)).write(to: path, options: .withoutOverwriting)
+        } catch {
+          AutoEdition.log("Не удалось сохранить копию плана · " + error.localizedDescription)
+        }
+      } catch {
+        presentError("Не удалось создать папку монтажа. " + error.localizedDescription)
+        return
+      }
     } else {
       return
     }
@@ -560,35 +650,14 @@ extension Studio {
           self.sourceVersions = versions
           self.proposal = answer
           if let destination {
-            if automatic {
-              // The editable cut can be reused even if the finishing app
-              // goes away. An optional sidecar must never block the movie.
-              let path = destination.deletingLastPathComponent().appendingPathComponent(
-                "AquaLens-Plan.json")
-              do {
-                let file = try self.planDocument(answer)
-                try JSONEncoder().encode(file).write(to: path, options: .withoutOverwriting)
-              } catch {
-                AutoEdition.log("Не удалось сохранить копию плана · " + error.localizedDescription)
-              }
-            }
             self.runMontage(preparing: false, destination: destination, automatic: automatic)
           }
-        } else if let destination {
+        } else if let destination, let output {
           do {
             try commitMovie(tmp, destination)
             self.outputs = [destination]
+            self.readMontageResult(in: output.directory)
             if automatic {
-              let result = destination.deletingLastPathComponent().appendingPathComponent("result.json")
-              if let data = try? Data(contentsOf: result),
-                let summary = try? JSONSerialization.jsonObject(with: data) as? [String: Any]
-              {
-                self.finishEngine = summary["engine"] as? String ?? ""
-                if summary["report"] as? Bool == true {
-                  self.colorReport = result.deletingLastPathComponent().appendingPathComponent(
-                    "AquaLens-Color.html")
-                }
-              }
               AutoEdition.log("Фильм · " + destination.path)
               if AutoEdition.batch { DispatchQueue.main.async { exit(0) } }
             } else {
@@ -606,6 +675,7 @@ extension Studio {
       if let plan {
         request["proposal"] = try JSONSerialization.jsonObject(with: JSONEncoder().encode(plan))
       }
+      request["manualMovie"] = output?.manualName
       let data = try JSONSerialization.data(withJSONObject: request)
       let input = Pipe()
       job.standardInput = input
@@ -619,9 +689,8 @@ extension Studio {
           quick
           ? ["-B", director, "prepare", tmp.path]
           : ["-B", scripts.appendingPathComponent("pipeline.py").path, tmp.path, trim]
-      } else {
-        let mode = automatic ? (launchResolve ? "auto" : "auto-quiet") : "export"
-        job.arguments = ["-B", director, mode, tmp.path, trim]
+      } else if let output {
+        job.arguments = ["-B", director, output.mode, tmp.path, trim]
       }
       try job.run()
       agentTask = job

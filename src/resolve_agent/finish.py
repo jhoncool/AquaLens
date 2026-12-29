@@ -91,37 +91,62 @@ def produce(folder, job):
     return verdict
 
 
-def automatic(inputs, settings, shots, out, trim, *, launch=False):
-    """Use only a new output folder created by the automatic-import path."""
+def automatic(inputs, settings, shots, out, trim, *, launch=False, manual_movie=None):
+    """Finish one cut in a dedicated directory, regardless of how editing began."""
     if os.environ.get('AQUALENS_AGENT','qwen') != 'qwen':
-        raise ValueError('Автомонтаж при импорте работает только локально')
+        raise ValueError('Сравнение цвета работает только локально')
     out = Path(out)
     folder = out.parent/'Resolve'
     sound = bool(settings['sound'] and any(
         not s.moment.photo and inputs[s.moment.source]['audio'] for s in shots))
-    info = dict(frames=sum(s.frames for s in shots),sound=sound,
+    info = dict(frames=sum(s.frames for s in shots),sound=sound,launchAllowed=launch,
                 sources=[Path(i['path']).name for i in inputs],
                 cuts=[dict(source=s.moment.source,start=s.start,frames=s.frames) for s in shots])
+    if manual_movie is not None:
+        info['manualMovie'] = manual_movie
+        color_report.movie_link(info)
     plan = dict(settings,mode='mixed')
+    if settings.get('grade', True):
+        finish_color(inputs, plan, shots, out, trim, folder, info, launch)
+    else:
+        info.update(engine='AquaLens',fallback='Colour disabled',mixer='none')
+        report('AquaLens · монтаж без коррекции цвета')
+        render(inputs,shots,out,trim,plan)
+        media.verify(out,info['frames'],sound)
+    info['explanation'] = color_report.explanation(info)
+    with (out.parent/'result.json').open('x') as f:
+        json.dump(info,f,ensure_ascii=False,allow_nan=False,indent=2)
+    report(f"Готово · {info['engine']}")
+
+
+def finish_color(inputs, plan, shots, out, trim, folder, info, launch):
     job = None
+    codec = plan.get('codec','hevc')
     try:
-        if not settings.get('grade',True):
-            raise ValueError('Colour disabled')
         with workspace():
             folder.mkdir(mode=0o700)
-            report('Resolve · подключение к рабочему проекту')
+            report('DaVinci Resolve · запуск или подключение' if launch
+                   else 'DaVinci Resolve · проверка фонового подключения')
             session, = call(folder,[dict(tool='connect',args=dict(launch=launch))],145)
             info.update(project=session['name'],version=session['version'],connection=session['mode'])
             job = media.prepare(folder,inputs,shots,plan,trim)
             verdict = produce(folder,job)
             info.update(choices=verdict['choices'],run=job['run'])
             report('Resolve · проверка длительности, звука и кодирование')
-            with tempfile.TemporaryDirectory(dir=out.parent) as tmp:
-                movie = Path(tmp)/'film.mp4'
-                media.encode(folder,'D',movie,settings.get('codec','hevc'))
-                report('Resolve · сверка фильма с выбранными кадрами')
-                info['verification'] = review.verify_export(folder,job,verdict['choices'],movie)
-                movie.rename(out)
+            try:
+                with tempfile.TemporaryDirectory(dir=out.parent) as tmp:
+                    movie = Path(tmp)/'film.mp4'
+                    media.encode(folder,'D',movie,codec)
+                    report('Resolve · сверка фильма с выбранными кадрами')
+                    info['verification'] = review.verify_export(folder,job,verdict['choices'],movie)
+                    movie.rename(out)
+            finally:
+                # Only this job's completed render. The project references media/,
+                # never this intermediate copy of the entire film.
+                try:
+                    (folder/'D.mov').unlink(missing_ok=True)
+                except OSError:
+                    info['cleanupFailed'] = True
             info['engine'] = 'Resolve'
             save_report(folder,job,info,verdict,out.parent)
             # A missing archive must not throw away a good, verified movie.
@@ -136,8 +161,6 @@ def automatic(inputs, settings, shots, out, trim, *, launch=False):
         info.pop('choices',None)
         info.pop('verification',None)
         try:
-            if not settings.get('grade',True):
-                raise ValueError('Colour disabled')
             with tempfile.TemporaryDirectory(dir=out.parent) as directory:
                 scratch = Path(directory)
                 if job:
@@ -148,7 +171,7 @@ def automatic(inputs, settings, shots, out, trim, *, launch=False):
                 else:
                     job = media.prepare(scratch,inputs,shots,plan,trim,label='AquaLens')
                 movie = scratch/'film.mp4'
-                verdict = offline.finish(scratch,job,movie,settings.get('codec','hevc'))
+                verdict = offline.finish(scratch,job,movie,codec)
                 info.update(choices=verdict['choices'],mixer='local')
                 with (out.parent/'local-choices.json').open('x') as f:
                     json.dump(verdict,f,ensure_ascii=False,allow_nan=False,indent=2)
@@ -161,12 +184,9 @@ def automatic(inputs, settings, shots, out, trim, *, launch=False):
             info.pop('verification',None)
             info.update(mixer='none',localFallback=reason(offline_error))
             render(inputs,shots,out,trim,plan)
-            media.verify(out,info['frames'],sound)
+            media.verify(out,info['frames'],info['sound'])
     if job and info.get('mixer') != 'none':
         info['recipes'] = dict(A='AquaLens', B='RGB', C='Selective RGB', E='ASC CDL')
         for cut,clip in zip(info['cuts'],job['clips'],strict=True):
             if 'zoom' in clip:
                 cut['zoom'] = clip['zoom']
-    with (out.parent/'result.json').open('x') as f:
-        json.dump(info,f,ensure_ascii=False,allow_nan=False,indent=2)
-    report(f"Готово · {info['engine']}")

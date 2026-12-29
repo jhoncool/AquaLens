@@ -1,4 +1,5 @@
 import AVFoundation
+import ApplicationServices
 import SwiftUI
 import UniformTypeIdentifiers
 
@@ -85,6 +86,10 @@ private struct ModeButton: View {
 struct Home: View {
   @ObservedObject var s: Studio
 
+  private var resolveHelp: String {
+    "Действует и при нажатии «Автомонтаж», и при добавлении видео. Resolve может ненадолго выйти на передний план. Если запуск выключен, доступно только готовое фоновое подключение. Без связи фильм соберёт AquaLens."
+  }
+
   private var header: some View {
     HStack(spacing: 14) {
       Image(systemName: "water.waves").font(.system(size: 26, weight: .medium))
@@ -106,7 +111,7 @@ struct Home: View {
         if AutoEdition.enabled {
           Toggle("Автомонтаж при добавлении", isOn: $s.autoImport).disabled(s.agent != .qwen)
           Toggle("Разрешить запуск Resolve", isOn: $s.launchResolve)
-            .help("Запуск Resolve или подключение консоли может на мгновение вывести редактор вперёд. Выключи для работы только через готовое фоновое соединение. Если связи нет, AquaLens закончит монтаж локально.")
+            .help(resolveHelp)
           Divider()
         }
         Picker("Агент", selection: Binding(get: { s.agent }, set: { s.chooseAgent($0) })) {
@@ -198,13 +203,24 @@ struct Home: View {
       ModeButton(
         title: "Автомонтаж", symbol: "scissors",
         detail: s.proposal == nil
-          ? "Выбрать лучшие моменты и собрать из них один короткий фильм."
-          : "Собрать фильм по готовому плану. Повторный анализ не потребуется.",
+          ? "Выбрать моменты и цвет для каждой сцены. Собрать один короткий фильм."
+          : (s.reel.grade ? "Сравнить цвет по сценам и собрать один фильм по готовому плану."
+                          : "Собрать один фильм по готовому плану без коррекции цвета."),
         accent: Color(red: 0.48, green: 0.75, blue: 1), action: s.startMontage)
     }
   }
 
   private var footer: some View {
+    VStack(alignment: .leading, spacing: 6) {
+      resultActions
+      if !s.finishStatus.isEmpty {
+        Text(s.finishStatus).font(.callout).foregroundStyle(.secondary)
+          .lineLimit(2).help(s.finishStatus)
+      }
+    }
+  }
+
+  private var resultActions: some View {
     HStack(spacing: 12) {
       if !s.outputs.isEmpty {
         Image(systemName: s.outputs.count == s.expectedOutputs ? "checkmark.circle.fill" : "folder")
@@ -216,10 +232,6 @@ struct Home: View {
             : "Сохранено \(s.outputs.count) из \(s.expectedOutputs)"
         )
         .lineLimit(1).truncationMode(.middle)
-        if !s.finishEngine.isEmpty {
-          Text(s.finishEngine == "Resolve" ? "DaVinci Resolve" : "AquaLens")
-            .foregroundStyle(.secondary)
-        }
         if let report = s.colorReport {
           Button("Сравнить цвет") { NSWorkspace.shared.open(report) }
         }
@@ -258,10 +270,17 @@ struct Home: View {
             HStack {
               Toggle("Автомонтаж при добавлении", isOn: $s.autoImport)
                 .toggleStyle(.switch).disabled(s.agent != .qwen)
+                .help(s.agent == .qwen ? "Сразу собрать фильм при добавлении видео. Кнопка «Автомонтаж» работает и без этого." : "Для автозапуска выбери Qwen.")
               Spacer()
-              Text(s.agent != .qwen ? "Для автозапуска выбери Qwen" :
-                   (s.launchResolve ? "Запуск Resolve разрешён" : "Только фоновый Resolve"))
-                .foregroundStyle(.secondary).font(.callout)
+              if s.launchResolve && s.needsResolveAccess {
+                Button("Нужен доступ…") {
+                  if let url = URL(string: "x-apple.systempreferences:com.apple.preference.security?Privacy_Accessibility") {
+                    NSWorkspace.shared.open(url)
+                  }
+                }.help("Чтобы управлять Resolve, разреши AquaLens в разделе «Универсальный доступ».")
+              }
+              Toggle("Разрешить запуск Resolve", isOn: $s.launchResolve)
+                .toggleStyle(.switch).help(resolveHelp)
             }
           } else {
             Text("Что сделать с видео?").font(.system(size: 24, weight: .semibold)).padding(.top, 4)
@@ -282,6 +301,9 @@ struct Home: View {
         startPoint: .top, endPoint: .bottom)
     )
     .tint(aqua).preferredColorScheme(.dark)
+    .onReceive(NotificationCenter.default.publisher(for: NSApplication.didBecomeActiveNotification)) { _ in
+      s.needsResolveAccess = !AXIsProcessTrusted()
+    }
     .onDrop(of: [UTType.fileURL], isTargeted: $s.dropping) { items in
       guard !items.isEmpty, !s.editingReel, !s.analyzing else { return false }
       s.receiveDrop(items)

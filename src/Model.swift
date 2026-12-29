@@ -1,4 +1,5 @@
 import AVFoundation
+import ApplicationServices
 import SwiftUI
 import UniformTypeIdentifiers
 
@@ -114,7 +115,8 @@ enum ColorLook: String, CaseIterable {
       }
     }
   }
-  @Published var finishEngine = ""
+  @Published var finishStatus = ""
+  @Published var needsResolveAccess = !AXIsProcessTrusted()
   @Published var colorReport: URL?
   private var pendingImport: DispatchWorkItem?
   @Published var colorLook: ColorLook = .reefVivid
@@ -205,7 +207,7 @@ enum ColorLook: String, CaseIterable {
   @Published var outputs: [URL] = [] {
     didSet {
       if outputs.isEmpty {
-        finishEngine = ""
+        finishStatus = ""
         colorReport = nil
       }
     }

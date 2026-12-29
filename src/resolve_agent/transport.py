@@ -42,9 +42,15 @@ def windows():
     if not pid or not ax.available():
         return []
     app = ax.application(pid)
-    # Resolve hides floating windows (and may report an empty AXWindows) in the background.
-    main = app.get('AXMainWindow')
-    return (app.get('AXWindows') or []) + ([main] if main else [])
+    # On a background launch the Project Manager can be visible only as
+    # AXFocusedWindow, with an empty AXWindows list and no AXMainWindow.
+    # Reading the app's own focus does not activate it or move keyboard focus.
+    visible = list(app.get('AXWindows') or [])
+    for attribute in ('AXMainWindow', 'AXFocusedWindow'):
+        window = app.get(attribute)
+        if window is not None:
+            visible.append(window)
+    return visible
 
 
 def wait_for(fn, timeout=10):

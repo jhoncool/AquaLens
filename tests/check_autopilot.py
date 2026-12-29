@@ -10,6 +10,7 @@ import subprocess
 import sys
 import tempfile
 from unittest.mock import patch
+from urllib.parse import quote
 
 import numpy as np
 
@@ -100,6 +101,35 @@ def check(bundle):
         actual = review.small(Image.fromarray((sample/257.).round().astype(np.uint8)))
         assert np.abs(actual-expected).mean()<.035
         print(info['CFBundleName'], '· aligned ProRes, stabilisation, ABCE proofs, selective MP4 · OK')
+
+        # Manual export keeps the chosen name, even alongside unrelated files.
+        # Force a different winner on each shot and check actual decoded pixels.
+        manual = folder/'Риф · AquaLens'
+        manual.mkdir()
+        name = 'Риф #1 & 2.mp4'
+        output = manual/'.aqualens-test.mp4'
+        shots = [Shot(Moment(0,start+.5,100,'main',False,grade),start,1.,30)
+                 for start in (.3,1.6)]
+        baseline = (folder/'result.json').read_bytes()
+        def mixed(work,versions,label):
+            assert label == 'AquaLens' and versions == 'ABCE'
+            return dict(choices=['A','C'],shots=[dict(id=1),dict(id=2)])
+        with patch.dict(os.environ,{'AQUALENS_AGENT':'qwen'}), \
+                patch.object(finish,'RUNTIME',folder/'missing'), \
+                patch.object(offline,'choose',side_effect=mixed):
+            finish.automatic(inputs,options,shots,output,trim,launch=True,manual_movie=name)
+        output.rename(folder/name)
+        media.verify(folder/name,60,False)
+        result = json.loads((manual/'result.json').read_text())
+        assert result['engine'] == 'AquaLens' and result['choices'] == ['A','C']
+        assert result['verification']['samples'] == 6 and result['launchAllowed']
+        assert (folder/'result.json').read_bytes() == baseline and not list(manual.rglob('*.mp4'))
+        html = (manual/'AquaLens-Color.html').read_text()
+        url = '../'+quote(name,safe='')
+        for suffix in ('','#t=0.000','#t=1.000'):
+            assert f'href="{url}{suffix}"' in html
+        assert 'id="s0-A" checked' in html and 'id="s1-C" checked' in html
+        print('Manual · one MP4, two recipes, six verified frames, named report links · OK')
 
 
 if __name__ == '__main__':

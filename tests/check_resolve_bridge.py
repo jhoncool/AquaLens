@@ -14,6 +14,21 @@ import transport
 import timeline
 
 
+class BackgroundWindowTests(unittest.TestCase):
+    def test_project_manager_only_in_inactive_app_focus(self):
+        manager = {'AXRole':'AXWindow','AXTitle':'Project Manager','AXModal':False}
+        app = {'AXWindows':[], 'AXMainWindow':None, 'AXFocusedWindow':manager}
+        with patch.object(transport.console,'_resolve_pid',return_value=57), \
+                patch.object(transport.ax,'available',return_value=True), \
+                patch.object(transport.ax,'application',return_value=app), \
+                patch.object(transport.console,'_activate') as activate:
+            self.assertIs(transport.manager(),manager)
+            app['AXFocusedWindow'] = {'AXTitle':'New Project'}
+            self.assertIsNone(transport.manager())
+            self.assertTrue(transport.titled('New Project'))
+            activate.assert_not_called()
+
+
 class ConsoleTests(unittest.TestCase):
     def setUp(self):
         self.session = dict(name='AquaLens Auto 0123456789',id='expected')

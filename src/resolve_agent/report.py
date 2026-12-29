@@ -4,6 +4,7 @@ from html import escape
 from io import BytesIO
 from pathlib import Path
 import subprocess
+from urllib.parse import quote
 
 from PIL import Image
 
@@ -31,18 +32,43 @@ LOCAL_REASONS = {
     'No foreground fallback in AquaLens': 'Не удалось продолжить работу с Resolve в фоне.',
     'Resolve console not available': 'Связь с консолью Resolve прервалась.',
     'Resolve MCP is not installed': 'Подключение по MCP не установлено.',
+    'No Resolve installation': 'DaVinci Resolve не установлен.',
+    'No console': 'Не удалось открыть консоль Resolve.',
+    'Resolve did not reach the expected state': 'Resolve не успел подключиться.',
+    'Project is not empty': 'В проекте Resolve уже есть материалы.',
+    'Colour disabled': 'В плане выключена коррекция цвета.',
 }
+
+
+def explanation(info):
+    """Only fixed, user-facing text may reach the app or the comparison page."""
+    if info.get('engine') != 'AquaLens' or not info.get('fallback'):
+        return ''
+    default = ('Проверка в Resolve не завершилась.' if info.get('connection')
+               else 'Resolve был недоступен.')
+    return LOCAL_REASONS.get(info['fallback'], default)
+
+
+def movie_link(info):
+    # A manually named MP4 is one level above its report. Never interpret
+    # a filename as a path, URL scheme, query, fragment or HTML markup.
+    name = info.get('manualMovie')
+    if name is None:
+        return 'AquaLens.mp4'
+    if (not isinstance(name, str) or Path(name).name != name or '/' in name
+            or not name.lower().endswith('.mp4')):
+        raise ValueError('Expected the MP4 filename')
+    return '../' + quote(name, safe='')
 
 
 def summary(info, choices):
     """Show the actual route and the decisions, even after a partial Resolve run."""
     description = ''
     if info['engine'] == 'Resolve':
-        description = 'DaVinci Resolve собрал и экспортировал монтажную линию.'
+        description = ('DaVinci Resolve собрал один фильм. Вариант A сохраняет цвет AquaLens. '
+                       'Варианты B, C и E используют обработку Resolve.')
     elif info.get('mixer') == 'local':
-        fallback = info.get('fallback')
-        why = LOCAL_REASONS.get(fallback, 'Resolve был недоступен.') if fallback else ''
-        description = (why + ' AquaLens сравнил варианты и собрал фильм на этом Mac.').strip()
+        description = (explanation(info) + ' AquaLens сравнил варианты и собрал фильм на этом Mac.').strip()
     counts = ' &nbsp; · &nbsp; '.join(f'{TITLES[k]} × {choices.count(k)}'
                                       for k in 'ABCE' if k in choices)
     return (f'<p>{description}</p>' if description else '') + f'<p class="brand">{counts}</p>'
@@ -149,7 +175,7 @@ def section(folder, job, info, verdict, i, offset):
     exclusions = ('<p><small>'+'<br>'.join(reasons)+'</small></p>') if reasons else ''
     zoom = f" · Увеличение {(clip['zoom']-1)*100:.1f}%".replace('.',',') if 'zoom' in clip else ''
     return (f'<section><div class="line"><h2>{i+1:02} &nbsp; {TITLES[chosen]}</h2>'
-            f'<a href="AquaLens.mp4#t={offset/FPS:.3f}">Смотреть с {clock(offset)} ↗</a></div>'
+            f'<a href="{movie_link(info)}#t={offset/FPS:.3f}">Смотреть с {clock(offset)} ↗</a></div>'
             f'<small>{source} · Кадр в исходнике {clock(round(cut["start"]*FPS)+at)}'
             f' · В фильме {clock(offset+at)}{zoom}</small>'
             f'<div class="options">{"".join(panels)}</div>{exclusions}{note}</section>')
@@ -165,7 +191,7 @@ def write(folder, job, info, verdict, directory):
 <meta http-equiv="Content-Security-Policy" content="default-src 'none'; img-src data:; style-src 'unsafe-inline'">
 <title>Цвет фильма · AquaLens</title><style>{STYLE}</style><main><header>
 <div class="line"><div class="brand">Автомонтаж &nbsp; / &nbsp; {engine}</div>
-<a href="AquaLens.mp4">Открыть фильм · {seconds} с ↗</a></div>
+<a href="{movie_link(info)}">Открыть фильм · {seconds} с ↗</a></div>
 <h1>Как выбран цвет</h1>
 {summary(info, verdict['choices'])}
 <p>Сначала показан выбор агента. Переключайте обработку, чтобы сравнить один и тот же момент.

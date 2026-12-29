@@ -397,6 +397,83 @@ class FallbackTests(unittest.TestCase):
         runtime.start()
         self.addCleanup(runtime.stop)
 
+    def test_manual_launch_combines_the_choices_and_renders_only_d(self):
+        calls = []
+        verdict = dict(choices=['A','C','E'], shots=[{}, {}, {}])
+        job = dict(run='abc0123456',clips=[dict(mix=[0.,.1,1.1]) for _ in range(3)])
+
+        def call(folder, commands, timeout):
+            calls.extend(commands)
+            key = commands[0]['tool']
+            if key == 'connect':
+                return [dict(name='AquaLens Auto', version='21', mode='started')]
+            if key == 'render':
+                (folder/'D.mov').write_bytes(b'master')
+                return [dict(JobStatus='Complete')]
+            if key == 'archive':
+                return [dict(saved=True)]
+
+        def encode(folder, version, movie, codec):
+            self.assertEqual((folder/f'{version}.mov').read_bytes(), b'master')
+            movie.write_bytes(b'combined')
+
+        name = 'Риф #1 & "рыбы"?.mp4'
+        with patch.object(finish,'workspace',nullcontext), patch.object(finish,'call',call), \
+                patch.object(media,'prepare',return_value=job), patch.object(media,'encode',encode), \
+                patch.object(review,'choose',return_value=verdict), \
+                patch.object(review,'verify_choice') as verify_d, \
+                patch.object(review,'verify_export',return_value={'samples':9}) as verify_movie, \
+                patch.object(finish,'save_report'), patch.object(offline,'finish') as local:
+            finish.automatic(self.inputs,self.args[1],[self.shot]*3,self.out,'trim',
+                             launch=True,manual_movie=name)
+        self.assertEqual(calls[0],dict(tool='connect',args=dict(launch=True)))
+        self.assertEqual([c['args']['version'] for c in calls if c['tool']=='assemble'],list('ABCED'))
+        self.assertEqual([c['args']['version'] for c in calls if c['tool']=='render'],['D'])
+        verify_d.assert_called_once_with(self.folder/'Resolve',job,verdict)
+        self.assertEqual(verify_movie.call_args.args[2],['A','C','E'])
+        local.assert_not_called()
+        self.assertEqual(list(self.folder.rglob('*.mp4')),[self.out])
+        self.assertEqual(self.out.read_bytes(),b'combined')
+        self.assertFalse((self.folder/'Resolve/D.mov').exists())
+        info = json.loads((self.folder/'result.json').read_text())
+        self.assertEqual((info['engine'],info['connection'],info['choices']),('Resolve','started',['A','C','E']))
+        self.assertEqual(info['manualMovie'],name)
+        from urllib.parse import unquote
+        url = report.movie_link(info)
+        self.assertEqual(unquote(url),'../'+name)
+        self.assertFalse(any(mark in url for mark in '#"?& '))
+
+    def test_no_manual_path_or_url_in_the_report(self):
+        for name in ['../other.mp4','/tmp/other.mp4','https://foo/a.mp4','file.html','',123]:
+            with self.subTest(name=name), self.assertRaises(ValueError):
+                report.movie_link(dict(manualMovie=name))
+        self.assertEqual(report.movie_link({}),'AquaLens.mp4')
+
+    def test_manual_quiet_session_and_access_denied_have_a_local_explanation(self):
+        with patch.object(finish,'workspace',nullcontext), \
+                patch.object(finish,'call',side_effect=RuntimeError('Accessibility permission unavailable')) as connect, \
+                patch.object(media,'prepare',side_effect=OSError('low disk')), \
+                patch.object(finish,'render') as native, patch.object(media,'verify'):
+            finish.automatic(*self.args,launch=False,manual_movie='Риф.mp4')
+        connect.assert_called_once_with(self.folder/'Resolve',[dict(tool='connect',args=dict(launch=False))],145)
+        info = json.loads((self.folder/'result.json').read_text())
+        self.assertIn('Универсальный доступ',info['explanation'])
+        self.assertEqual(info['engine'],'AquaLens')
+        self.assertNotIn('choices',info)
+        native.assert_called_once()
+
+    def test_no_resolve_or_mixer_when_colour_disabled_in_a_saved_plan(self):
+        with patch.object(finish,'workspace') as workspace, patch.object(media,'prepare') as prepare, \
+                patch.object(finish,'render') as native, patch.object(media,'verify'):
+            finish.automatic(self.inputs,dict(sound=True,grade=False),[self.shot],self.out,'trim',
+                             launch=True,manual_movie='Риф.mp4')
+        workspace.assert_not_called()
+        prepare.assert_not_called()
+        native.assert_called_once()
+        info = json.loads((self.folder/'result.json').read_text())
+        self.assertEqual(info['engine'],'AquaLens')
+        self.assertIn('выключена',info['explanation'])
+
     def test_report_tracks_the_final_engine_without_revealing_console_text(self):
         info = dict(engine='AquaLens', mixer='local', project='AquaLens',
                     fallback='No foreground fallback in AquaLens')
