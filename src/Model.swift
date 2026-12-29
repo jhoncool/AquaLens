@@ -95,6 +95,12 @@ enum ColorLook: String, CaseIterable {
   }
 }
 
+struct ResolveCheck: Decodable {
+  let connected: Bool
+  let message: String
+  let needsAccess: Bool
+}
+
 @MainActor final class Studio: ObservableObject {
   @Published var autoImport = AutoEdition.enabled && (AutoEdition.batch
     || (UserDefaults.standard.object(forKey: "autoImport") as? Bool ?? true)) {
@@ -213,6 +219,71 @@ enum ColorLook: String, CaseIterable {
     }
   }
   @Published var expectedOutputs = 0
+
+  // The native prompt is reserved for a deliberate click. Imports and batch
+  // checks may report a missing permission but must never ask for it.
+  func requestResolveAccess() {
+    guard !AutoEdition.batch else { return }
+    let prompt = kAXTrustedCheckOptionPrompt.takeUnretainedValue() as String
+    needsResolveAccess = !AXIsProcessTrustedWithOptions([prompt: true] as CFDictionary)
+    if needsResolveAccess,
+      let url = URL(string: "x-apple.systempreferences:com.apple.preference.security?Privacy_Accessibility")
+    {
+      NSWorkspace.shared.open(url)
+    }
+  }
+
+  func checkResolve() {
+    guard !analyzing, !editingReel else { return }
+    cancelPendingImport()
+    let job = agentProcess(.qwen)
+    let pipe = Pipe()
+    job.standardInput = FileHandle.nullDevice
+    job.standardOutput = pipe
+    job.standardError = FileHandle.nullDevice
+    job.arguments = [
+      "-B", Bundle.main.resourceURL!.appendingPathComponent("director.py").path,
+      launchResolve ? "check-resolve" : "check-resolve-quiet",
+    ]
+    activity = "Проверяем DaVinci Resolve"
+    stage = launchResolve ? "Запуск или подключение к служебному проекту…" : "Проверяем готовое фоновое подключение…"
+    analyzing = true
+    job.terminationHandler = { [weak self] proc in
+      let data = pipe.fileHandleForReading.readDataToEndOfFile()
+      DispatchQueue.main.async {
+        guard let self, self.finishAgent() else { return }
+        guard proc.terminationStatus == 0,
+          let result = try? JSONDecoder().decode(ResolveCheck.self, from: data)
+        else {
+          self.presentError("Не удалось проверить Resolve. Проверь установку локального агента и моста MCP.")
+          return
+        }
+        if AutoEdition.batch {
+          AutoEdition.log(result.message)
+          exit(result.connected ? 0 : 1)
+        }
+        self.needsResolveAccess = result.needsAccess || !AXIsProcessTrusted()
+        let alert = NSAlert()
+        alert.messageText = result.connected ? "Resolve подключён" : "Нет подключения к Resolve"
+        alert.informativeText = result.message
+        if result.needsAccess {
+          alert.informativeText += "\n\nРазреши доступ установленной AquaLens, вернись и повтори проверку."
+          alert.addButton(withTitle: "Запросить доступ…")
+          alert.addButton(withTitle: "Закрыть")
+        }
+        if alert.runModal() == .alertFirstButtonReturn && result.needsAccess {
+          self.requestResolveAccess()
+        }
+      }
+    }
+    do {
+      try job.run()
+      agentTask = job
+    } catch {
+      analyzing = false
+      presentError("Не удалось запустить проверку. Проверь установку локального агента.")
+    }
+  }
 
   func choose() {
     guard !editingReel, !analyzing else { return }

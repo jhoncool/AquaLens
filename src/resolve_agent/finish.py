@@ -63,6 +63,34 @@ def action(tool, version, **kwargs):
     return dict(tool=tool,args=dict(version=version),**kwargs)
 
 
+def connect(folder, launch):
+    session, = call(folder,[dict(tool='connect',args=dict(launch=launch))],145)
+    return session
+
+
+def check_connection(*, launch=False):
+    """Exercise the actual bridge without importing footage or rendering."""
+    messages = {
+        'started': 'DaVinci Resolve запущен. Служебный проект готов.',
+        'attached': 'AquaLens подключилась к открытому DaVinci Resolve.',
+        'warm': 'Фоновое подключение к DaVinci Resolve работает.',
+    }
+    try:
+        with workspace(), tempfile.TemporaryDirectory(prefix='aqualens-check-') as tmp:
+            mode = connect(Path(tmp),launch)['mode']
+            return dict(connected=True,mode=mode,message=messages[mode],needsAccess=False)
+    except (OSError,RuntimeError,ValueError,KeyError,TypeError,subprocess.SubprocessError) as error:
+        failure = reason(error)
+        needs_access = failure == 'Accessibility permission unavailable'
+        if needs_access:
+            message = 'macOS не разрешает AquaLens управлять интерфейсом Resolve.'
+        elif failure == 'No ready background console':
+            message = 'Нет фонового подключения. Включи «Разрешить запуск Resolve» и повтори проверку.'
+        else:
+            message = color_report.explanation(dict(engine='AquaLens',fallback=failure))
+        return dict(connected=False,needsAccess=needs_access,message=message)
+
+
 def save_report(folder, job, info, verdict, directory):
     """The visual explanation is optional. Never discard a verified film for it."""
     try:
@@ -127,7 +155,7 @@ def finish_color(inputs, plan, shots, out, trim, folder, info, launch):
             folder.mkdir(mode=0o700)
             report('DaVinci Resolve · запуск или подключение' if launch
                    else 'DaVinci Resolve · проверка фонового подключения')
-            session, = call(folder,[dict(tool='connect',args=dict(launch=launch))],145)
+            session = connect(folder,launch)
             info.update(project=session['name'],version=session['version'],connection=session['mode'])
             job = media.prepare(folder,inputs,shots,plan,trim)
             verdict = produce(folder,job)

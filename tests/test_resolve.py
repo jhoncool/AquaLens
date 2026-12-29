@@ -397,6 +397,47 @@ class FallbackTests(unittest.TestCase):
         runtime.start()
         self.addCleanup(runtime.stop)
 
+    def test_check_connection_only_connects_and_cleans_its_workspace(self):
+        for mode in ('started','attached','warm'):
+            with self.subTest(mode=mode), patch.object(finish,'workspace',nullcontext), \
+                    patch.object(finish,'call',return_value=[dict(mode=mode)]) as call, \
+                    patch.object(media,'prepare') as prepare, patch.object(finish,'render') as render:
+                result = (finish.check_connection() if mode == 'warm'
+                          else finish.check_connection(launch=True))
+                self.assertTrue(result['connected'] and result['message'])
+                self.assertFalse(result['needsAccess'])
+                self.assertEqual(result['mode'],mode)
+                call.assert_called_once()
+                directory, commands, _ = call.call_args.args
+                self.assertEqual(commands,[dict(tool='connect',args=dict(launch=mode!='warm'))])
+                self.assertFalse(directory.exists())
+                prepare.assert_not_called()
+                render.assert_not_called()
+
+    def test_check_connection_distinguishes_access_and_background_mode(self):
+        for reason, access, message in (
+                ('Accessibility permission unavailable',True,'macOS'),
+                ('No ready background console',False,'Разрешить запуск Resolve'),
+                ('A different project is open',False,'другой проект'),
+                ('error /private/path.mov',False,'недоступен')):
+            with self.subTest(reason=reason), patch.object(finish,'workspace',nullcontext), \
+                    patch.object(finish,'call',side_effect=RuntimeError(reason)):
+                result = finish.check_connection()
+                self.assertFalse(result['connected'])
+                self.assertEqual(result['needsAccess'],access)
+                self.assertIn(message,result['message'])
+                self.assertNotIn('/private/',result['message'])
+
+    def test_check_connection_missing_runtime_and_unknown_mode(self):
+        with patch.object(finish,'call') as call:
+            result = finish.check_connection(launch=True)
+            self.assertFalse(result['connected'] or result['needsAccess'])
+            self.assertIn('MCP',result['message'])
+            call.assert_not_called()
+        with patch.object(finish,'workspace',nullcontext), \
+                patch.object(finish,'call',return_value=[dict(mode='unexpected')]):
+            self.assertFalse(finish.check_connection()['connected'])
+
     def test_manual_launch_combines_the_choices_and_renders_only_d(self):
         calls = []
         verdict = dict(choices=['A','C','E'], shots=[{}, {}, {}])
@@ -549,6 +590,11 @@ class FallbackTests(unittest.TestCase):
         (runtime/'bin').mkdir(parents=True)
         (runtime/'bin/python').touch()
         with patch.object(finish,'RUNTIME',runtime), finish.workspace():
+            with patch.object(finish,'call') as call:
+                result = finish.check_connection(launch=True)
+                self.assertFalse(result['connected'] or result['needsAccess'])
+                self.assertIn('Другой монтаж',result['message'])
+                call.assert_not_called()
             with self.assertRaisesRegex(BlockingIOError, 'already using Resolve'), finish.workspace():
                 self.fail('concurrent access')
 

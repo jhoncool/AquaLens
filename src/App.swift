@@ -112,6 +112,8 @@ struct Home: View {
           Toggle("Автомонтаж при добавлении", isOn: $s.autoImport).disabled(s.agent != .qwen)
           Toggle("Разрешить запуск Resolve", isOn: $s.launchResolve)
             .help(resolveHelp)
+          Button("Проверить Resolve…", action: s.checkResolve)
+            .help("Проверить связь с редактором без анализа видео и экспорта фильма.")
           Divider()
         }
         Picker("Агент", selection: Binding(get: { s.agent }, set: { s.chooseAgent($0) })) {
@@ -273,11 +275,8 @@ struct Home: View {
                 .help(s.agent == .qwen ? "Сразу собрать фильм при добавлении видео. Кнопка «Автомонтаж» работает и без этого." : "Для автозапуска выбери Qwen.")
               Spacer()
               if s.launchResolve && s.needsResolveAccess {
-                Button("Нужен доступ…") {
-                  if let url = URL(string: "x-apple.systempreferences:com.apple.preference.security?Privacy_Accessibility") {
-                    NSWorkspace.shared.open(url)
-                  }
-                }.help("Чтобы управлять Resolve, разреши AquaLens в разделе «Универсальный доступ».")
+                Button("Нужен доступ…", action: s.requestResolveAccess)
+                  .help("Запросить системное разрешение для управления Resolve.")
               }
               Toggle("Разрешить запуск Resolve", isOn: $s.launchResolve)
                 .toggleStyle(.switch).help(resolveHelp)
@@ -328,6 +327,10 @@ struct Home: View {
   func applicationDidFinishLaunching(_ notification: Notification) {
     if AutoEdition.batch {
       let args = CommandLine.arguments.dropFirst(2)
+      if args.contains("--check-resolve") {
+        studio.checkResolve()
+        return
+      }
       if args.contains("--h264") { studio.hevc = false }
       if let value = args.first(where: { $0.hasPrefix("--seconds=") }) {
         studio.limitAgent = true

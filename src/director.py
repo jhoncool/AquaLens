@@ -360,6 +360,10 @@ def export_plan(inputs, options, proposal, out, trim):
 
 if __name__ == "__main__":
     signal.signal(signal.SIGTERM, stop_processing)
+    if sys.argv[1] in ("check-resolve", "check-resolve-quiet"):
+        from resolve_agent.finish import check_connection
+        print(json.dumps(check_connection(launch=sys.argv[1] == "check-resolve")))
+        sys.exit(0)
     data = json.load(sys.stdin)
     if sys.argv[1] == "prepare":
         result = request_plan(data["inputs"], data["options"])
