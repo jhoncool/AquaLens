@@ -125,7 +125,25 @@ struct ResolveCheck: Decodable {
   @Published var needsResolveAccess = !AXIsProcessTrusted()
   @Published var colorReport: URL?
   private var pendingImport: DispatchWorkItem?
-  @Published var colorLook: ColorLook = .reefVivid
+  @Published var colorLook = ColorLook(
+    rawValue: UserDefaults.standard.string(forKey: "WholeLook") ?? "") ?? .reefVivid {
+    didSet { UserDefaults.standard.set(colorLook.rawValue, forKey: "WholeLook") }
+  }
+  @Published var tuning: WholeTuning = {
+    guard let data = UserDefaults.standard.data(forKey: "WholeTuning"),
+      let value = try? JSONDecoder().decode(WholeTuning.self, from: data), value.valid
+    else { return WholeTuning() }
+    return value
+  }() {
+    didSet {
+      if let data = try? JSONEncoder().encode(tuning) {
+        UserDefaults.standard.set(data, forKey: "WholeTuning")
+      }
+    }
+  }
+  @Published var editingColor = false
+  @Published var colourSelections: [URL: SourceColonies] = [:]
+
   @Published var agent: AnalysisAgent = .qwen
   func chooseAgent(_ next: AnalysisAgent) {
     guard next != agent, !analyzing else { return }
@@ -172,6 +190,7 @@ struct ResolveCheck: Decodable {
     didSet {
       if oldValue != reelFiles {
         discardPlan()
+        colourSelections = colourSelections.filter { reelFiles.contains($0.key) }
         outputs = []
       }
     }
@@ -286,12 +305,12 @@ struct ResolveCheck: Decodable {
   }
 
   func choose() {
-    guard !editingReel, !analyzing else { return }
+    guard !editingColor, !editingReel, !analyzing else { return }
     openFiles(pickSources())
   }
 
   func openFiles(_ files: [URL]) {
-    guard !editingReel, !analyzing, !files.isEmpty else { return }
+    guard !editingColor, !editingReel, !analyzing, !files.isEmpty else { return }
     let previous = reelFiles
     appendSources(files)
     guard AutoEdition.enabled, autoImport, agent == .qwen, previous != reelFiles else { return }
@@ -299,7 +318,7 @@ struct ResolveCheck: Decodable {
     let batch = reelFiles
     let work = DispatchWorkItem { [weak self] in
       guard let self, self.autoImport, self.agent == .qwen, self.reelFiles == batch,
-        !self.analyzing, !self.editingReel, self.error == nil else { return }
+        !self.analyzing, !self.editingColor, !self.editingReel, self.error == nil else { return }
       do {
         let target = try AutoEdition.destination()
         self.startMontage(to: target, automatic: true)

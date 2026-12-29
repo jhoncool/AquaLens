@@ -73,11 +73,21 @@ struct ReelOptions: Codable, Equatable {
   var reefPower = 0.40
   // Missing in older saved plans, which keep their original tracked correction.
   var reefLook: Grade.ReefLook? = .reefVivid
+  var detailMix: DetailMix? = DetailMix()
 
   func previewGrade(_ cut: ReelProposal.Cut, result: Bool) -> Grade {
     var value = cut.grade
     if !grade { value.amount = 0 }
-    if !adaptive { value.curve = nil }
+    value.detailMix = result && grade && zones ? (cut.detailMix ?? detailMix) : nil
+    if !result || !grade || !zones { value.colonies = nil }
+    if !adaptive {
+      if (value.detailMix != nil || value.colonies != nil),
+        value.curve?.contains(where: { $0.accents?.isEmpty == false }) == true {
+        value.fixedLighting = true
+      } else {
+        value.curve = nil
+      }
+    }
     value.reefLook = result && grade && zones && cut.habitat != "wreck" ? reefLook : nil
     value.vividFilm = value.reefLook == .reefVivid
     value.reefPower = value.reefLook == nil ? nil : reefPower
@@ -95,7 +105,8 @@ struct ReelProposal: Codable {
     let box, reef: [Double]
     let thumbnail: Data
     let photo: Bool
-    let grade: Grade
+    var grade: Grade
+    var detailMix: DetailMix? = nil
     var actors: [Actor]? = nil
     var habitat: String? = nil
     var layers: [ColorPart]? = nil
@@ -180,6 +191,7 @@ struct ScenePreview: View {
 }
 
 struct MontageSheet: View {
+  @ViewState private var showMix = false
   @ObservedObject var s: Studio
 
   var canAsk: Bool {
@@ -355,6 +367,16 @@ struct MontageSheet: View {
     VStack(alignment: .leading, spacing: 13) {
       HStack {
         Label("Настройки монтажа", systemImage: "film.stack").font(.title2.bold())
+        Button("Детали") { showMix = true }
+          .disabled(s.analyzing || !s.reel.zones || !s.reel.grade)
+          .popover(isPresented: $showMix) {
+            VStack(alignment: .leading) {
+              Text("Детали всего фильма").font(.headline)
+              DetailSliders(mix: Binding(
+                get: { s.reel.detailMix ?? .off }, set: { s.reel.detailMix = $0 }))
+              Text("Индивидуальные поправки сцен имеют приоритет.").font(.caption)
+            }.padding().frame(width: 355)
+          }
         AgentMenu(s: s)
         Menu("План") {
           Button("Быстрый план · один запрос", action: s.quickPlan).disabled(!canAsk)
@@ -451,7 +473,7 @@ extension Studio {
 
   func montageSettings() {
     cancelPendingImport()
-    guard !editingReel, !analyzing else { return }
+    guard !editingColor, !editingReel, !analyzing else { return }
     editingReel = true
     if proposal != nil { _ = checkPlan() }
   }
@@ -502,7 +524,7 @@ extension Studio {
   }
 
   func startMontage() {
-    guard !analyzing else { return }
+    guard !editingColor, !analyzing else { return }
     cancelPendingImport()
     if !editingReel && reelFiles.isEmpty {
       appendSources(pickSources("Выбери исходники для одного короткого фильма."))

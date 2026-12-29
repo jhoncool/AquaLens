@@ -225,10 +225,15 @@ struct CutPreview: View {
   let cut: ReelProposal.Cut
   let url: URL
   @StateObject private var video = CutPlayer()
+  @ViewState private var editingDetails = false
   private var mode: Int { video.mode }
 
   private var grade: Grade {
-    s.reel.previewGrade(cut, result: mode == 2)
+    s.reel.previewGrade(current, result: mode == 2)
+  }
+  private var current: ReelProposal.Cut {
+    guard let plan = s.proposal, plan.shots.indices.contains(index) else { return cut }
+    return plan.shots[index]
   }
   private var actors: [Actor] {
     guard let plan = s.proposal, plan.shots.indices.contains(index) else { return [] }
@@ -287,6 +292,10 @@ struct CutPreview: View {
       HStack {
         Text(cut.title).font(.title2.bold()).lineLimit(1)
         Spacer()
+        Button("Детали…") {
+          if video.playing { video.toggle() }
+          editingDetails = true
+        }.disabled(!s.reel.zones || !s.reel.grade || cut.grade.amount <= 0 || mode != 2)
         if let parts = cut.layers, !parts.isEmpty,
           ColorPart.valid(parts, actors: actors.count, reef: cut.reef, habitat: cut.habitat)
         {
@@ -334,7 +343,7 @@ struct CutPreview: View {
           Text(String(format: "%.1f / %.1f с   ·   1×", video.elapsed, cut.span)).monospacedDigit()
         }.buttonStyle(.plain).disabled(!video.ready || video.failed)
       }
-      if !cut.box.isEmpty || !cut.reef.isEmpty || s.reel.reefLook != nil {
+      if cut.grade.amount > 0 {
         HStack(spacing: 18) {
           Toggle("Зоны", isOn: $s.reel.zones)
           if !cut.box.isEmpty {
@@ -390,6 +399,9 @@ struct CutPreview: View {
       .task {
         await video.prepare(url, cut: cut, grade: grade)
         refresh()
+      }
+      .sheet(isPresented: $editingDetails, onDismiss: { refresh() }) {
+        DetailEditor(s: s, scene: PreviewSelection(id: index, shot: current, url: url))
       }
       .onChange(of: mode) { _, _ in refresh() }
       .onChange(of: actors) { _, _ in refresh() }

@@ -204,6 +204,16 @@ def wait_for_cut(process, path):
                 raise sp.TimeoutExpired(process.args,elapsed) from None
 
 
+def freeze_lighting(grade):
+    # Motion samples share timestamps with the lighting curve. Fixing white
+    # balance should not remove the moving fish that protect a selected reef.
+    if ((grade.get('detailMix') or grade.get('colonies'))
+            and any(k.get('accents') for k in grade.get('curve') or [])):
+        grade['fixedLighting'] = True
+    else:
+        grade.pop('curve', None)
+
+
 def cut_source(trim, item, shot, settings, src, *, original=False, camera=None):
     m = shot.moment
     if original:
@@ -211,13 +221,17 @@ def cut_source(trim, item, shot, settings, src, *, original=False, camera=None):
     else:
         grade = grade_for_interval(m.probes, shot.start, shot.span, m.grade)
         if not settings.get("adaptive", True):
-            grade.pop("curve", None)
+            freeze_lighting(grade)
     params = dict(grade, stamp=settings.get("stamp", "crop"))
     if camera:
         params['cameraPath'] = camera
-    command = [trim, item["path"], src, str(shot.start), str(shot.span),
-               json.dumps(params,allow_nan=False)]
-    with sp.Popen(command) as child:
+    # Tracked colonies can exceed the process argument limit.
+    command = [trim, item["path"], src, str(shot.start), str(shot.span), "-"]
+    with tempfile.TemporaryFile() as payload:
+        payload.write(json.dumps(params, allow_nan=False).encode())
+        payload.seek(0)
+        child = sp.Popen(command, stdin=payload)
+    with child:
         try:
             code = wait_for_cut(child,Path(src))
         except BaseException:

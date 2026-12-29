@@ -75,7 +75,7 @@ def _overlap(a, b):
     return dx*dy/math.sqrt(w*h*s*t)
 
 
-def _project(cv, before, after, box):
+def _project(cv, before, after, box, *, with_transform=False):
     """Перенос по согласованному движению ветвей и их ближайшего окружения."""
     if before.shape != after.shape:
         return None
@@ -108,7 +108,8 @@ def _project(cv, before, after, box):
     edge = min(x/w, (width-x)/w, y/h, (height-y)/h)
     trust = min(1., max(.15, (edge+.20)/.60))
     projected = np.array([u, v, w*scale, h*scale])/units
-    return box + trust*(projected-box)
+    result = box + trust*(projected-box)
+    return (result, transform) if with_transform else result
 
 
 def _track_boxes(points, track, read, cv):
@@ -201,3 +202,177 @@ def follow(points, detections, read=None, cv=None):
                 outline.extend((round(float(x+w*.5*math.cos(angle)), 5),
                                 round(float(y+h*.5*math.sin(angle)), 5)))
             points[i].corals = [dict(id=first, outline=outline, strength=1.)]
+
+
+def colony_shape(frame, box, cv, outline=None):
+    """One connected canopy per selection. The drag is a seed, never a paint mask."""
+    height, width = frame.shape[:2]
+    units = np.array([width, height])
+    x, y, w, h = np.array(box)*np.tile(units, 2)
+    seed = np.zeros((height, width), np.uint8)
+    r, g, b = frame.astype(np.float32).transpose(2, 0, 1)
+    if outline is not None:
+        # A freehand boundary lets the user separate two touching colonies.
+        pts = np.asarray(outline)
+        if (not 6 <= pts.size <= 1024 or pts.size % 2
+                or not ((pts >= 0) & (pts <= 1)).all()):
+            raise ValueError('Неверный контур')
+        polygon = np.rint(pts.reshape(-1, 2)*units).astype(np.int32)
+        cv.fillPoly(seed, [polygon], 1)
+    else:
+        cv.ellipse(seed, (round(x), round(y)), (round(.5*w), round(.5*h)), 0, 0, 360, 1, -1)
+    if seed.sum() < 12:
+        raise ValueError('Слишком маленькая область')
+
+    # Relative exposure and texture in two directions. A single silhouette
+    # or a bright patch of featureless sand cannot seed a branching colony.
+    texture = cv.cornerMinEigenVal(g, 7, ksize=3)
+    reference = min(np.percentile(g, 92), np.percentile(g[seed > 0], 90)+15)
+    threshold = float(np.clip(.78*reference, 68, 165))
+    body = ((g > threshold) & (texture > 56) & (b-g < 36) & (g-b < 48))
+    if outline is None:
+        # Close the holes between branches, break thin bridges to neighbours.
+        density = cv.blur(body.astype(np.float32), (11, 11))
+        dense = (density > .32).astype(np.uint8)
+        # The gap fill must be narrower than the bridges removed above,
+        # otherwise a shared rocky base reconnects neighbouring crowns.
+        dense = cv.morphologyEx(dense, cv.MORPH_OPEN,
+                                cv.getStructuringElement(cv.MORPH_ELLIPSE, (11, 11)))
+        dense = cv.morphologyEx(dense, cv.MORPH_CLOSE,
+                                cv.getStructuringElement(cv.MORPH_ELLIPSE, (7, 7)))
+        n, labels = cv.connectedComponents(dense)
+        hits = np.bincount(labels[seed > 0], minlength=n)
+        if n < 2 or hits[1:].max() < max(8, seed.sum()*.12):
+            return None
+        selected = (labels == hits[1:].argmax()+1).astype(np.uint8)
+        # Restore the outside tips once we know which crown they belong to.
+        seed = cv.dilate(selected, cv.getStructuringElement(cv.MORPH_ELLIPSE, (13, 13)))
+        contours, _ = cv.findContours(seed, cv.RETR_EXTERNAL, cv.CHAIN_APPROX_SIMPLE)
+        polygon = max(contours, key=cv.contourArea)
+
+    # Store just one shape on the anchor, relative to the moving box.
+    tolerance = .85
+    while True:
+        points = cv.approxPolyDP(polygon, tolerance, True).reshape(-1, 2)
+        if len(points) <= 32:
+            break
+        tolerance *= 1.3
+    lo, hi = points.min(axis=0), points.max(axis=0)
+    if len(points) < 3 or min(hi-lo) < 2 or cv.contourArea(points) < 10:
+        return None
+    surface = body & (seed != 0)
+    if surface.sum() < 8:
+        surface = (g >= np.median(g[seed != 0])) & (seed != 0)
+    def middle(channel):
+        return round(float(np.median(channel[surface])/255), 5)
+    contour = dict(points=np.round((points-lo)/(hi-lo), 5).reshape(-1).tolist(),
+                   light=middle(g), blue=middle(b-g), red=middle(r))
+    bounds = np.concatenate(((hi+lo)/2/units, (hi-lo)/units))
+    return bounds, contour
+
+
+def _occlusions(frame, neighbors, box, cv):
+    """Compact moving foreground seen against registered, textured branches."""
+    if not neighbors:
+        return []
+    h, w = frame.shape[:2]
+    green = frame[:, :, 1].astype(np.float32)
+    hue = frame[:, :, 2]-green
+    errors = []
+    for neighbor, transform in neighbors:
+        other = cv.warpAffine(neighbor, transform, (w, h),
+                              flags=cv.WARP_INVERSE_MAP | cv.INTER_LINEAR,
+                              borderMode=cv.BORDER_REPLICATE).astype(np.float32)
+        delta = .7*abs(other[:, :, 1]-green) + abs(other[:, :, 2]-other[:, :, 1]-hue)
+        errors.append(cv.blur(delta, (5, 5)))
+    # Movement of the camera is already removed. Keep only compact smooth
+    # flanks that differ from the reef on both sides of the sampled time.
+    change = np.minimum.reduce(errors)
+    texture = cv.blur(abs(green-cv.blur(green, (5, 5))), (5, 5))
+    score = np.clip((change-16)/16, 0, 1)*np.clip((15-texture)/10, 0, 1)
+    moving = (cv.blur(score, (5, 5)) > .23).astype(np.uint8)
+    _, _, stats, centers = cv.connectedComponentsWithStats(moving)
+    x, y, width, height = box
+    found = []
+    for (left, top, dx, dy, size), (cx, cy) in zip(stats[1:], centers[1:]):
+        if (size < 7 or size < .22*dx*dy or dx > w*.27 or dy > h*.32
+                or abs(cx/w-x) > .54*width or abs(cy/h-y) > .54*height):
+            continue
+        # Pack normalised corners into four bytes per exclusion for saved plans.
+        corners = [left/w, top/h, (left+dx)/w, (top+dy)/h]
+        found.append((size, [round(255*float(v)) for v in corners]))
+    return [v for _, bounds in sorted(found, reverse=True)[:16] for v in bounds]
+
+
+def trace_selection(ffmpeg, source, start, end, anchor, box, cv, outline=None):
+    """Trace a single connected colony in both directions up to cuts or lost motion."""
+    import subprocess
+    if cv is None:
+        raise ValueError("Для отслеживания колонии нужен OpenCV")
+    if not 0 <= start <= anchor <= end or len(box) != 4 or not all(0 < n <= 1 for n in box):
+        raise ValueError("Неверная область коралла")
+    w, h, rate = 320, 180, 6
+    # Sample relative to the user's frame, including an anchor for a still.
+    # The upper bound is 145 small RGB samples regardless of source length.
+    steps = min(72, int((anchor-start)*rate))
+    begin = anchor - steps/rate
+    count = steps + 1 + min(72, int((end-anchor)*rate))
+    cmd = [ffmpeg, '-nostdin', '-v', 'error', '-ss', str(begin), '-i', str(source),
+           '-vf', f'fps={rate}:round=up,scale={w}:{h}:flags=bilinear,format=rgb24',
+           '-frames:v', str(count), '-an', '-f', 'rawvideo', '-']
+    data = subprocess.check_output(cmd, timeout=100)
+    frames = np.frombuffer(data, np.uint8).reshape(-1, h, w, 3)
+    if len(frames) <= steps:
+        raise ValueError("Нет опорного кадра")
+    selection = colony_shape(frames[steps], box, cv, outline)
+    if selection is None:
+        return None
+    box, contour = selection
+    gray = [cv.cvtColor(frame, cv.COLOR_RGB2GRAY) for frame in frames]
+
+    neighbors = {steps: []}
+
+    def key(i, rect):
+        at = anchor if i == steps else round(anchor + (i-steps)/rate, 6)
+        result = dict(at=at, **dict(zip(('x', 'y', 'w', 'h'), (round(float(v), 6) for v in rect))))
+        exclusions = _occlusions(frames[i], neighbors[i], rect, cv)
+        if exclusions:
+            result['exclusions'] = exclusions
+        return result
+
+    positions = {steps: box}
+    for direction in (-1, 1):
+        rect = box
+        i = steps
+        while 0 <= i+direction < len(gray):
+            j = i+direction
+            if cv.absdiff(cv.blur(gray[i], (7, 7)), cv.blur(gray[j], (7, 7))).mean() > 45:
+                break
+            try:
+                motion = _project(cv, gray[i], gray[j], rect, with_transform=True)
+            except cv.error:
+                break
+            if motion is None:
+                break
+            projected, transform = motion
+            x, y, dx, dy = projected
+            if not (0 < x < 1 and 0 < y < 1 and .45 < dx/box[2] < 2.25):
+                break
+            if outline is None:
+                # Reacquire only the same surface. In particular, a crown
+                # cropped by the frame can reveal new branches during a pan.
+                detection = colony_shape(frames[j], projected, cv)
+                if detection is not None:
+                    measured, color = detection
+                    if (_overlap(projected, measured) > .74
+                            and abs(color['light']-contour['light']) < .12
+                            and abs(color['blue']-contour['blue']) < .08):
+                        projected = .62*projected+.38*measured
+            neighbors[i].append((frames[j], transform))
+            neighbors[j] = [(frames[i], cv.invertAffineTransform(transform))]
+            rect, i = projected, j
+            positions[i] = rect
+    keys = [key(i, positions[i]) for i in sorted(positions)]
+    contour['atStart'] = keys[0]['at']-start < 1/rate
+    contour['atEnd'] = end-keys[-1]['at'] < 1/rate
+    return dict(path=keys, contour=contour)

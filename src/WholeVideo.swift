@@ -2,7 +2,31 @@ import AVFoundation
 import SwiftUI
 import UniformTypeIdentifiers
 
+struct SourceColonies {
+  let version: SourceVersion
+  var layers: [Colony]
+}
+
+struct WholeSettings: Encodable {
+  let tuning: WholeTuning
+  let colonies: [Colony]
+}
+
 extension Studio {
+  func editColor() {
+    guard !editingColor, !editingReel, !analyzing else { return }
+    cancelPendingImport()
+    if reelFiles.isEmpty {
+      appendSources(pickSources("Выбери записи для настройки цвета."))
+    }
+    if !reelFiles.isEmpty { editingColor = true }
+  }
+
+  func colonies(for source: URL) -> [Colony] {
+    guard let entry = colourSelections[source], entry.version == SourceVersion(source) else { return [] }
+    return entry.layers
+  }
+
   // Оба сценария выводят этап работы в stdout. При отмене сохраняем сообщение об остановке.
   func progressPipe(for job: Process) -> Pipe {
     let pipe = Pipe()
@@ -26,7 +50,7 @@ extension Studio {
   }
 
   func onlyColor() {
-    guard !editingReel, !analyzing else { return }
+    guard !editingColor, !editingReel, !analyzing else { return }
     cancelPendingImport()
     if reelFiles.isEmpty {
       appendSources(
@@ -81,7 +105,7 @@ extension Studio {
   }
 
   func correctWholeFile(_ source: URL, _ target: URL) {
-    guard !editingReel, !analyzing else { return }
+    guard !editingColor, !editingReel, !analyzing else { return }
     guard !([source] + reelFiles).contains(where: { sameFile($0, target) }) else {
       error = "Выбери другое имя, чтобы сохранить оригинал."
       return
@@ -130,7 +154,7 @@ extension Studio {
     let script = Bundle.main.resourceURL!.appendingPathComponent("whole.py")
     job.arguments = [
       "-B", script.path, source.path, String(asset.duration.seconds), tmp.path,
-      trim.path, hevc ? "hevc" : "h264", colorLook.rawValue,
+      trim.path, hevc ? "hevc" : "h264", colorLook.rawValue, "--settings",
     ]
     activity =
       jobs.count > 1
@@ -163,6 +187,14 @@ extension Studio {
       }
     }
     do {
+      // A full set of colony tracks can exceed both argv and pipe buffers.
+      let settings = WholeSettings(tuning: tuning, colonies: colonies(for: source))
+      let url = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+      try JSONEncoder().encode(settings).write(to: url, options: .withoutOverwriting)
+      defer { try? FileManager.default.removeItem(at: url) }
+      let input = try FileHandle(forReadingFrom: url)
+      defer { try? input.close() }
+      job.standardInput = input
       try job.run()
       agentTask = job
     } catch {

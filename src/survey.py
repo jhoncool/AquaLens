@@ -10,6 +10,7 @@ import numpy as np
 from PIL import Image
 
 import corals
+import details
 import subjects
 
 # OpenCV есть не у всех установок агента. Без него остаётся фазовая корреляция.
@@ -34,6 +35,7 @@ class Probe:
     light: tuple = (0., 0., 0., 0.)  # зелёная вода, темнота, пятно света, взвесь
     corals: list | None = None
     detail: subjects.Detail | None = None
+    accents: list | None = None
 
 
 def conditions(r, g, b, sharpness):
@@ -166,6 +168,7 @@ def survey(ffmpeg, file, duration, count, calm=True, sequences=None):
     cmd = [ffmpeg, "-nostdin", "-hide_banner", "-loglevel", "info", "-nostats",
            "-threads", "5", "-i", file, "-map", "0:v:0", "-an", "-vf", vf,
            "-fps_mode", "passthrough", "-c:v", "rawvideo", "-threads", "1", "-f", "rawvideo", "-"]
+    accents = []
     previous = None
     points, offsets, detections, bounds = [], [], [], []
     # Малые JPEG во временном файле освобождают память для локальной модели.
@@ -186,6 +189,7 @@ def survey(ffmpeg, file, duration, count, calm=True, sequences=None):
                 left, top, right, bottom = bounds[-1]
                 if sequences is not None and ambient:
                     point.detail = subjects.detail(frame[top:bottom, left:right],cv2)
+                accents.append(details.regions(frame[top:bottom, left:right], cv2))
                 detections.append(corals.candidates(frame[top:bottom, left:right], cv2) if ambient else [])
                 offsets.append(spool.tell())
                 Image.fromarray(frame).save(spool, format="JPEG", quality=91)
@@ -215,9 +219,11 @@ def survey(ffmpeg, file, duration, count, calm=True, sequences=None):
             jpg = spool.read(end-offsets[i] if end else -1)
             return Image.open(BytesIO(jpg)).convert('RGB')
 
+        def luminance(i):
+            return np.asarray(read(i).crop(bounds[i]).convert("L"))
+
+        details.follow(points, accents, luminance, cv2)
         if any(detections):
-            def luminance(i):
-                return np.asarray(read(i).crop(bounds[i]).convert("L"))
             corals.follow(points, detections, luminance, cv2)
 
         picks = []
@@ -367,7 +373,10 @@ def grade_for_interval(points, start, span, original):
         return dict(zip(LIGHT_FIELDS, map(float, np.round(row[6:], 4))))
     base["light"] = light(mid)
     base.pop("corals", None)
+    base.pop("accents", None)
     if len(soft) < 2 or mid[0]<.002:
+        if len(selected) == 1 and selected[0].accents:
+            base["accents"] = selected[0].accents
         if len(selected) == 1 and selected[0].corals:
             base["corals"] = selected[0].corals
         return base
@@ -377,12 +386,15 @@ def grade_for_interval(points, start, span, original):
     keys = []
     for i, (p, v) in enumerate(zip(selected, soft)):
         if (i%stride and i+1 < len(selected) and not p.cut and not selected[i+1].cut
-                and not (selected[i-1].corals or p.corals or selected[i+1].corals)):
+                and not (selected[i-1].corals or p.corals or selected[i+1].corals)
+                and not (selected[i-1].accents or p.accents or selected[i+1].accents)):
             continue
         # Сила масштабируется, поэтому нулевая позиция ползунка всегда отключает базу.
         deltas = {k: round(float(x), 5) for k, x in zip(COLOR_FIELDS[1:], (v-mid)[1:])}
         keys.append(dict(at=round(p.at, 6), cut=p.cut, light=light(v),
                          scale=round(float(v[0]/mid[0]), 5), **deltas))
+        if p.accents:
+            keys[-1]["accents"] = p.accents
         if p.corals:
             keys[-1]["corals"] = p.corals
     base['curve'] = keys

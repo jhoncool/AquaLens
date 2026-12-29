@@ -52,6 +52,7 @@ struct SavedPlan: Codable {
       Set(doc.sources).count == doc.sources.count,
       doc.sources.allSatisfy({ !$0.name.isEmpty && !$0.name.contains("/") && $0.bytes > 0 }),
       doc.options.prompt.count <= 1000, (5...180).contains(doc.options.seconds),
+      doc.options.detailMix?.valid != false,
       (0...1).contains(doc.options.subjectPower), (0...1).contains(doc.options.reefPower),
       ["crop", "blur", "keep"].contains(doc.options.stamp),
       ["hevc", "h264"].contains(doc.options.codec),
@@ -75,6 +76,12 @@ extension ReelProposal.Cut {
       photo ? span <= 0.151 : abs(Double(frames) / 30 - span) < 0.001,
       ["single", "school", "reef", "water"].contains(focus),
       ["warm", "cool", "neutral"].contains(accent ?? "neutral"), title.count <= 100,
+      detailMix?.valid != false, grade.detailMix?.valid != false,
+      DetailRegion.valid(grade.accents), (grade.colonies?.count ?? 0) <= Colony.limit,
+      Set((grade.colonies ?? []).map(\.id)).count == (grade.colonies?.count ?? 0),
+      grade.colonies?.allSatisfy({ c in
+        c.valid && c.path.allSatisfy { $0.at >= start - 0.001 && $0.at <= start + span + 0.001 }
+      }) != false,
       grade.light?.valid != false, (actors?.count ?? 0) <= 3,
       (grade.corals ?? []).count <= 2, grade.corals?.allSatisfy(\.valid) != false,
       ColorPart.valid(layers, actors: actors?.count ?? 0, reef: reef, habitat: habitat),
@@ -103,7 +110,7 @@ extension ReelProposal.Cut {
       guard curve.count <= 256 else { return false }
       var time = -1.0
       for key in curve {
-        guard key.light?.valid != false, key.at > time, key.at >= start - 1,
+        guard DetailRegion.valid(key.accents), key.light?.valid != false, key.at > time, key.at >= start - 1,
           (key.corals ?? []).count <= 2, key.corals?.allSatisfy(\.valid) != false,
           key.at <= start + span + 1,
           (0...3).contains(key.scale),

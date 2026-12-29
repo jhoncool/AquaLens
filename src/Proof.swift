@@ -25,7 +25,8 @@ struct Proof: Decodable {
   }
 
   private func render(_ index: Int, in folder: URL) throws {
-    guard let first = grades.first, grades.count <= 4, times.count <= 100,
+    guard let first = grades.first, grades.count <= 4, grades.allSatisfy(Engine.shared.canRender),
+      times.count <= 100,
       span > 0, span <= 15.001, start >= 0
     else { throw CocoaError(.fileReadCorruptFile) }
     let asset = AVURLAsset(url: URL(fileURLWithPath: path))

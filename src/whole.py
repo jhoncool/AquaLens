@@ -66,7 +66,15 @@ def local_color(source, duration, trim, grade, look):
             for w in windows if (w['box'] or w['reef']) and w['grade'].get('amount', 0.) > 0.]
 
 
-def correct(source, duration, out, trim, codec, look="reefVivid"):
+def reef_grade(source, duration, look):
+    points, _ = survey(root/"video/bin/ffmpeg", str(source), duration, 1)
+    base = dict(amount=.97, warmth=.21, water=.12, contrast=.63, detail=.34, exposure=.015)
+    grade = grade_for_interval(points, 0., duration, base)
+    grade.update(reefLook=look, faunaPower=.85)
+    return grade
+
+
+def correct(source, duration, out, trim, codec, look="reefVivid", settings=None):
     source, out = Path(source), Path(out)
     if out.exists() or source.resolve() == out.resolve():
         raise ValueError("Файл назначения уже существует")
@@ -74,11 +82,7 @@ def correct(source, duration, out, trim, codec, look="reefVivid"):
     if look in ("reefSoft", "reefVivid"):
         # Both reef looks use the same continuous base. The renderer measures
         # texture on every frame, without gaps or a second layer over the reef.
-        points, _ = survey(root/"video/bin/ffmpeg", str(source), duration, 1)
-        base = dict(amount=.97, warmth=.21, water=.12, contrast=.63, detail=.34, exposure=.015)
-        grade = grade_for_interval(points, 0., duration, base)
-        grade["reefLook"] = look
-        grade["faunaPower"] = .85
+        grade = reef_grade(source, duration, look)
     else:
         grade = analyze(str(source), duration)
         if look in ("gentle", "vivid"):
@@ -87,8 +91,18 @@ def correct(source, duration, out, trim, codec, look="reefVivid"):
         grade.pop("stamp", None)
         grade.pop("zones", None)
         tracks = local_color(source, duration, trim, grade, look)
+        if tracks and settings:
+            for track in tracks:
+                zones = track.get('zones')
+                if zones:
+                    for key in ('subjectPower', 'reefPower'):
+                        zones[key] *= settings['tuning']['amount']
         if tracks:
             grade["tracks"] = tracks
+    if settings:
+        grade['wholeTuning'] = settings['tuning']
+        if settings.get('colonies'):
+            grade['colonies'] = settings['colonies']
     report("Только цвет · Подготовка экспорта")
     # Экспортируем картинку в исходном размере. Если дорожка совместима с MP4,
     # переносим её без перекодирования. Для PCM из MOV предусмотрен AAC.
@@ -110,4 +124,16 @@ def correct(source, duration, out, trim, codec, look="reefVivid"):
 
 if __name__ == "__main__":
     signal.signal(signal.SIGTERM, stop_processing)
-    correct(sys.argv[1], float(sys.argv[2]), *sys.argv[3:])
+    if sys.argv[1] == '--preview':
+        grade = reef_grade(sys.argv[2], float(sys.argv[3]), 'reefVivid')
+        Path(sys.argv[4]).write_text(json.dumps(grade, allow_nan=False))
+    elif sys.argv[1] == '--colony':
+        from survey import cv2
+        from corals import trace_selection
+        start, end, anchor, *box = map(float, sys.argv[4:11])
+        outline = list(map(float, sys.argv[11:])) or None
+        keys = trace_selection(root/'video/bin/ffmpeg', sys.argv[2], start, end, anchor, box, cv2, outline)
+        Path(sys.argv[3]).write_text(json.dumps(keys, allow_nan=False))
+    else:
+        settings = json.load(sys.stdin) if sys.argv[-1] == '--settings' else None
+        correct(sys.argv[1], float(sys.argv[2]), *sys.argv[3:7], settings=settings)

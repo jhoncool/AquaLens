@@ -458,6 +458,109 @@ import Foundation
       }
     }
     precondition(read(engine.filter(goldReef, vivid, 0.5), 402) == read(goldReef, 402))
+    // All controls are independent. Empty and zero settings preserve the old grade.
+    precondition(Engine.detailKernel != nil && Engine.colonyKernel != nil)
+    var details = school
+    details.detailMix = .off
+    let warmFish = field(CIColor(red: 0.09, green: 0.41, blue: 0.26))
+    let ungraded = read(engine.filter(warmFish, school), 402)
+    let subject = DetailRegion(id: 5, kind: .fish, x: 0.419, y: 0.50, w: 0.16, h: 0.6, strength: 1)
+    details.accents = [subject]
+    precondition(read(engine.filter(warmFish, details), 402) == ungraded)
+    details.detailMix?.fish = 1
+    let coloured = engine.filter(warmFish, details)
+    precondition(read(coloured, 402) != ungraded)
+    precondition(read(coloured, 100) == ungraded)
+    precondition(read(engine.filter(warmFish, details, mask: .fish), 402)[0] > 100)
+    precondition(read(engine.filter(warmFish, details, mask: .spots), 402)[0] == 0)
+    details.detailMix?[.fish] = .blue
+    precondition(read(engine.filter(warmFish, details), 402)[2] > read(coloured, 402)[2])
+    precondition(read(engine.filter(warmFish, details), 100) == ungraded)
+    details.detailMix?[.fish] = nil
+    precondition(read(engine.filter(warmFish, details), 402) == read(coloured, 402))
+    precondition(!DetailRegion.valid([subject, subject]))
+    var shifted = subject
+    shifted.x += 0.08
+    let half = DetailRegion.interpolate([subject], [shifted], 0.5)!.first!
+    precondition(abs(half.x - 0.459) < 0.001)
+    precondition(DetailRegion.interpolate([subject], nil, 0.5)!.first!.strength == 0.5)
+    let aKey = ColonyKey(at: 2, x: 0.42, y: 0.5, w: 0.14, h: 0.7)
+    let bKey = ColonyKey(at: 2.2, x: 0.44, y: 0.5, w: 0.14, h: 0.7)
+    let aLayer = Colony(tint: .rose, anchor: 2, path: [aKey,bKey])
+    var bLayer = Colony(tint: .mint, anchor: 2, path: [aKey,bKey])
+    for i in bLayer.path.indices { bLayer.path[i].x += 0.25 }
+    precondition(aLayer.valid && aLayer.position(at: 3) == nil)
+    precondition(abs(aLayer.position(at: 2.1)!.x - 0.43) < 0.001)
+    precondition(!Colony(anchor: 2, path: [bKey,aKey]).valid)
+    details = school
+    details.colonies = [aLayer,bLayer]
+    let two = engine.filter(goldReef, details.resolved(at: 2))
+    let untinted = engine.filter(goldReef, school)
+    precondition(read(two, 402)[0] > read(untinted, 402)[0])
+    precondition(read(two, 642)[1] > read(untinted, 642)[1])
+    precondition(read(two, 100) == read(untinted, 100))
+    let only = engine.filter(goldReef, details.resolved(at: 2), colonyMask: bLayer.id)
+    precondition(read(only, 402)[0] == 0 && read(only, 642)[0] > 0)
+    // When a pan brings two independent crowns together, shared pixels cannot
+    // receive a full-strength second tint. A disabled layer releases its area.
+    var crossing = details
+    var meeting = bLayer
+    meeting.path[1].x = bKey.x
+    crossing.colonies = [aLayer, meeting]
+    var firstOnly = details
+    firstOnly.colonies = [aLayer]
+    let overlapping = crossing.resolved(at: 2.2)
+    precondition(read(engine.filter(goldReef, overlapping, colonyMask: meeting.id), 422)[0] == 0)
+    precondition(read(engine.filter(goldReef, overlapping), 422) ==
+                 read(engine.filter(goldReef, firstOnly.resolved(at: 2.2)), 422))
+    crossing.colonies?[0].strength = 0
+    precondition(read(engine.filter(goldReef, crossing.resolved(at: 2.2),
+                                    colonyMask: meeting.id), 422)[0] > 0)
+    // A second drag on the same colony must reuse its layer. Two disjoint
+    // shapes sharing a bounding box are still independently selectable.
+    var traced = aLayer
+    traced.contour = ColonyContour(points: [0,0, 1,0, 1,1, 0,1], light: 0.45, blue: 0.01, red: 0.02)
+    precondition(traced.valid && traced.overlaps(traced) && !traced.overlaps(bLayer))
+    var upper = traced, lower = traced
+    upper.contour = ColonyContour(points: [0,0, 1,0, 0,1], light: 0.45, blue: 0.01, red: 0.02)
+    lower.contour = ColonyContour(points: [1,1, 0,1, 1,0], light: 0.45, blue: 0.01, red: 0.02)
+    precondition(!upper.overlaps(lower))
+    precondition(traced.position(at: 2.21) == nil)
+    traced.contour?.atEnd = true
+    precondition(traced.position(at: 2.30) != nil && traced.weight(at: 2.30) == traced.strength)
+    traced.tint = .violet
+    traced.strength = 1
+    var full = school
+    full.colonies = [traced]
+    let proof = full.resolved(at: 2)
+    precondition(read(engine.filter(goldReef, proof, colonyMask: traced.id), 402)[0] > 0)
+    // Silver flanks can match the brightness of the tips and have no warm
+    // fish key. The branch outline alone must not pick them up.
+    let silverFlank = field(CIColor(red: 0.01, green: 0.75, blue: 0.87))
+      .cropped(to: CGRect(x: 390, y: 25, width: 28, height: 15)).composited(over: goldReef)
+    let silverMask = engine.filter(silverFlank, proof, colonyMask: traced.id)
+    precondition(read(silverMask, 402)[0] == 0 && read(silverMask, 440)[0] > 0)
+    precondition(read(engine.filter(silverFlank, proof), 402) ==
+                 read(engine.filter(silverFlank, school), 402))
+    // Simulate a flank at several positions, including the untracked case.
+    for x in [385, 402, 426] {
+      let overlay = warmFish.cropped(to: CGRect(x: x-6, y: 24, width: 13, height: 17))
+        .composited(over: goldReef)
+      precondition(read(engine.filter(overlay, proof, colonyMask: traced.id), x)[0] == 0)
+      precondition(read(engine.filter(overlay, proof), x) == read(engine.filter(overlay, school), x))
+    }
+    full.colonies?[0].path[0].exclusions = [100, 64, 115, 192]
+    precondition(read(engine.filter(goldReef, full.resolved(at: 2), colonyMask: traced.id), 402)[0] == 0)
+    full.colonies?[0].path[0].exclusions = [100, 64, 115]
+    precondition(full.colonies?.first?.valid == false)
+    precondition(read(engine.filter(goldReef, details.resolved(at: 3)), 402) == read(untinted, 402))
+    let blueSea = field(CIColor(red: 0.005, green: 0.45, blue: 0.74))
+    precondition(read(engine.filter(blueSea, details.resolved(at: 2)), 402) ==
+                 read(engine.filter(blueSea, school), 402))
+    var tuning = WholeTuning()
+    tuning.amount = 0
+    precondition(read(engine.filter(goldReef, tuning.apply(to: details).resolved(at: 2)), 402)
+                 == read(goldReef, 402))
     vivid.amount = 0
     precondition(read(engine.filter(goldReef, vivid), 402) == read(goldReef, 402))
     print("Проверены границы, свет, интерполяция и раздельные маски Core Image.")

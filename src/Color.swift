@@ -58,12 +58,279 @@ struct CoralPatch: Equatable, Codable {
   }
 }
 
+// The path belongs to one source and uses its original timeline. Gaps outside
+// the verified interval never freeze an accent on unrelated scenery.
+struct ColonyKey: Codable, Equatable {
+  var at, x, y, w, h: Double
+  // Normalized corners, in groups of four. Exclude moving foreground
+  // independently of the fish colour controls and of the chosen tint.
+  var exclusions: [UInt8]? = nil
+  var valid: Bool {
+    at >= 0 && (-0.5...1.5).contains(x) && (-0.5...1.5).contains(y)
+      && w > 0 && h > 0 && w <= 2.25 && h <= 2.25
+      && (exclusions?.count ?? 0) <= 64 && (exclusions?.count ?? 0).isMultiple(of: 4)
+  }
+}
+
+struct ColonyContour: Codable, Equatable {
+  let points: [Double]
+  let light, blue, red: Double
+  var atStart: Bool = false
+  var atEnd: Bool = false
+  var valid: Bool {
+    (6...64).contains(points.count) && points.count.isMultiple(of: 2)
+      && points.allSatisfy { (0...1).contains($0) }
+      && (0...1).contains(light) && (-1...1).contains(blue) && (0...1).contains(red)
+  }
+
+  func outline(_ box: ColonyKey) -> [Double] {
+    points.enumerated().map { i, value in
+      let p = i.isMultiple(of: 2) ? box.x + (value - 0.5) * box.w : box.y + (value - 0.5) * box.h
+      return max(-0.5, min(1.5, p))
+    }
+  }
+}
+
+struct Colony: Codable, Equatable, Identifiable {
+  enum Tint: String, Codable, CaseIterable {
+    case cream, coral, amber, lemon, lime, mint, blue, violet, rose
+    var rgb: (Double, Double, Double) {
+      switch self {
+      case .cream: return (1, 0.84, 0.58)
+      case .coral: return (1, 0.31, 0.12)
+      case .amber: return (1, 0.59, 0.07)
+      case .lemon: return (1, 0.91, 0.11)
+      case .lime: return (0.56, 0.87, 0.13)
+      case .mint: return (0.12, 0.88, 0.61)
+      case .blue: return (0.22, 0.54, 1)
+      case .violet: return (0.65, 0.32, 1)
+      case .rose: return (1, 0.32, 0.62)
+      }
+    }
+  }
+  static let limit = 8
+  var id = UUID()
+  var tint: Tint = .cream
+  var strength = 0.60
+  var anchor: Double
+  var path: [ColonyKey]
+  var contour: ColonyContour? = nil
+
+  var valid: Bool {
+    guard contour?.valid != false, (0...1).contains(strength), (1...160).contains(path.count),
+      path.allSatisfy(\.valid), path.contains(where: { $0.at == anchor })
+    else { return false }
+    return zip(path, path.dropFirst()).allSatisfy { $1.at > $0.at && $1.at - $0.at < 0.5 }
+  }
+
+  func position(at time: Double) -> ColonyKey? {
+    guard let first = path.first, let last = path.last else { return nil }
+    let lead = contour?.atStart == true ? 1.0/6 : (path.count == 1 ? 0.14 : 0)
+    let tail = contour?.atEnd == true ? 1.0/6 : (path.count == 1 ? 0.14 : 0)
+    guard time >= first.at - lead, time <= last.at + tail else { return nil }
+    guard let i = path.firstIndex(where: { $0.at >= time }) else { return last }
+    if i == 0 { return first }
+    let a = path[i-1], b = path[i], t = (time - a.at) / (b.at - a.at)
+    func blend(_ x: Double, _ y: Double) -> Double { x + t * (y - x) }
+    return ColonyKey(at: time, x: blend(a.x,b.x), y: blend(a.y,b.y),
+                     w: blend(a.w,b.w), h: blend(a.h,b.h))
+  }
+
+  func outline(at time: Double) -> [Double]? {
+    guard let p = position(at: time) else { return nil }
+    if let contour { return contour.outline(p) }
+    // Selections saved before contour tracing only contain a moving box.
+    var result: [Double] = []
+    for i in 0..<24 {
+      let angle = Double(i) * .pi / 12
+      result += [p.x + 0.5*p.w*cos(angle), p.y + 0.5*p.h*sin(angle)]
+    }
+    return result
+  }
+
+  func occlusions(at time: Double) -> [(CGRect, Double)] {
+    var areas: [(CGRect, Double)] = []
+    for key in path where abs(key.at - time) < 0.18 {
+      guard let limits = key.exclusions, limits.count.isMultiple(of: 4) else { continue }
+      let t = min(1, (0.18 - abs(key.at - time)) / 0.115)
+      for i in stride(from: 0, to: limits.count, by: 4) {
+        let x = Double(limits[i])/255, y = Double(limits[i+1])/255
+        let w = Double(limits[i+2])/255 - x, h = Double(limits[i+3])/255 - y
+        guard w > 0, h > 0 else { continue }
+        let box = CGRect(x: x, y: y, width: w, height: h)
+        areas.append((box.insetBy(dx: -0.28*w - 0.008, dy: -0.28*h - 0.014), t*t*(3 - 2*t)))
+      }
+    }
+    return areas
+  }
+
+  // Selecting the same canopy again edits its existing palette. Compare the
+  // actual silhouettes, since boxes of separate neighbours can overlap.
+  func overlaps(_ other: Colony) -> Bool {
+    guard let a = path.first, let b = other.path.first, let c = path.last, let d = other.path.last,
+          max(a.at, b.at) <= min(c.at, d.at) else { return false }
+    let time = min(max(other.anchor, a.at), c.at)
+    func shape(_ layer: Colony) -> CGPath {
+      let path = CGMutablePath()
+      if let coords = layer.outline(at: time) {
+        path.addLines(between: stride(from: 0, to: coords.count, by: 2).map {
+          CGPoint(x: coords[$0], y: coords[$0+1])
+        })
+        path.closeSubpath()
+      }
+      return path
+    }
+    let lhs = shape(self), rhs = shape(other)
+    let r1 = lhs.boundingBox, r2 = rhs.boundingBox
+    guard r1.intersects(r2) else { return false }
+    let small = r1.width*r1.height < r2.width*r2.height ? r1 : r2
+    var either = 0, both = 0
+    for row in 0..<24 {
+      for col in 0..<24 {
+        let p = CGPoint(x: small.minX + (Double(col)+0.5)*small.width/24,
+                        y: small.minY + (Double(row)+0.5)*small.height/24)
+        let one = lhs.contains(p), two = rhs.contains(p)
+        if one || two { either += 1 }
+        if one && two { both += 1 }
+      }
+    }
+    return both > max(4, either/2)
+  }
+
+  func weight(at time: Double) -> Double {
+    guard let first = path.first, let last = path.last else { return 0 }
+    let start = contour?.atStart == true || first.at < 0.18 ? 1 :
+      (time - first.at + 0.14) / min(0.40, anchor - first.at + 0.14)
+    let end = contour?.atEnd == true ? 1 :
+      (last.at - time + 0.14) / min(0.40, last.at - anchor + 0.14)
+    let t = max(0, min(1, start, end))
+    return strength * t * t * (3 - 2 * t)
+  }
+}
+
+struct WholeTuning: Codable, Equatable {
+  var amount = 1.0
+  var warmth = 0.0
+  var contrast = 0.0
+  var reef = 0.40
+  var fauna = 0.85
+  var mix = DetailMix()
+
+  var valid: Bool {
+    mix.valid && [amount, reef, fauna].allSatisfy { (0...1).contains($0) }
+      && abs(warmth) <= 0.5 && abs(contrast) <= 0.5
+  }
+
+  func apply(to original: Grade) -> Grade {
+    var grade = original
+    grade.amount *= amount
+    grade.warmth = min(1, max(-1, grade.warmth + warmth))
+    grade.contrast = min(1, max(0, grade.contrast + contrast))
+    grade.detailMix = mix
+    if grade.reefLook != nil {
+      grade.reefPower = reef
+      grade.faunaPower = fauna
+    }
+    return grade
+  }
+}
+
+// Nil in older plans. These controls affect only the additional detail pass.
+struct DetailMix: Codable, Equatable {
+  var fish = 0.80
+  var distant = 0.45
+  var fins = 0.65
+  var spots = 0.75
+  var body = 0.50
+  var bars = 0.55
+  var water = 0.0
+  var tints: [String: Colony.Tint]? = nil
+
+  static let off = Self(fish: 0, distant: 0, fins: 0, spots: 0, body: 0, bars: 0, water: 0)
+  var valid: Bool {
+    [fish, distant, fins, spots, body, bars, water].allSatisfy { (0...1).contains($0) }
+      && (tints ?? [:]).keys.allSatisfy { name in DetailChannel.allCases.contains { $0.name == name } }
+  }
+  subscript(_ channel: DetailChannel) -> Colony.Tint? {
+    get { tints?[channel.name] }
+    set {
+      var values = tints ?? [:]
+      values[channel.name] = newValue
+      tints = values.isEmpty ? nil : values
+    }
+  }
+  func color(_ channel: DetailChannel) -> CIVector {
+    guard let rgb = self[channel]?.rgb else { return CIVector(x: 0, y: 0, z: 0, w: 0) }
+    return CIVector(x: rgb.0, y: rgb.1, z: rgb.2, w: 1)
+  }
+}
+
+enum DetailChannel: Int, CaseIterable {
+  case fish, distant, fins, spots, body, bars, water
+  var name: String { String(describing: self) }
+
+  var key: WritableKeyPath<DetailMix, Double> {
+    switch self {
+    case .fish: return \.fish
+    case .distant: return \.distant
+    case .fins: return \.fins
+    case .spots: return \.spots
+    case .body: return \.body
+    case .bars: return \.bars
+    case .water: return \.water
+    }
+  }
+}
+
+// A search ellipse is not the final mask. Recheck the signal on each frame.
+struct DetailRegion: Codable, Equatable {
+  enum Kind: String, Codable { case fish, pattern }
+  let id: Int
+  let kind: Kind
+  var x, y, w, h, strength: Double
+
+  static func valid(_ regions: [Self]?) -> Bool {
+    guard let regions else { return true }
+    return regions.count <= 16 && Set(regions.map(\.id)).count == regions.count
+      && regions.allSatisfy {
+        $0.id >= 0 && $0.w > 0 && $0.h > 0 && $0.w <= 1.5 && $0.h <= 1.5
+          && (0...1).contains($0.x) && (0...1).contains($0.y) && (0...1).contains($0.strength)
+      }
+  }
+
+  static func interpolate(_ left: [Self]?, _ right: [Self]?, _ t: Double) -> [Self]? {
+    if t <= 0 || (left == nil && right == nil) { return left }
+    if t >= 1 { return right }
+    let a = left ?? [], b = right ?? []
+    var result = a.map { l in
+      var p = l
+      if let r = b.first(where: { $0.id == l.id && $0.kind == l.kind }) {
+        p.x += (r.x - l.x) * t
+        p.y += (r.y - l.y) * t
+        p.w += (r.w - l.w) * t
+        p.h += (r.h - l.h) * t
+        p.strength += (r.strength - l.strength) * t
+      } else {
+        p.strength *= 1 - t
+      }
+      return p
+    }
+    for r in b where !a.contains(where: { $0.id == r.id && $0.kind == r.kind }) {
+      var p = r
+      p.strength *= t
+      result.append(p)
+    }
+    return result
+  }
+}
+
 // Времена принадлежат исходному asset. Одинаковый результат при перемотке и экспорте.
 struct GradeKey: Equatable, Codable {
   let at, scale, warmth, water, contrast, detail, exposure: Double
   let cut: Bool
   var light: SceneLight? = nil
   var corals: [CoralPatch]? = nil
+  var accents: [DetailRegion]? = nil
 }
 
 struct Grade: Equatable, Codable {
@@ -83,9 +350,17 @@ struct Grade: Equatable, Codable {
   var curve: [GradeKey]? = nil
   var light: SceneLight? = nil
   var corals: [CoralPatch]? = nil
+  var accents: [DetailRegion]? = nil
+
+  var detailMix: DetailMix? = nil
+  var colonies: [Colony]? = nil
+  var sampleTime: Double? = nil
+  var fixedLighting: Bool? = nil
 
   func resolved(at time: Double) -> Grade {
-    guard time.isFinite, amount > 0, let keys = curve, !keys.isEmpty else { return self }
+    var g = self
+    if colonies != nil { g.sampleTime = time }
+    guard time.isFinite, amount > 0, let keys = curve, !keys.isEmpty else { return g }
     var low = 0
     var high = keys.count
     while low < high {
@@ -96,8 +371,9 @@ struct Grade: Equatable, Codable {
     let b = keys[min(low, keys.count - 1)]
     let t = b.cut || b.at <= a.at ? 0 : min(1, max(0, (time - a.at) / (b.at - a.at)))
     func blend(_ x: Double, _ y: Double) -> Double { x + (y - x) * t }
-    var g = self
     g.curve = nil
+    if detailMix != nil || colonies != nil { g.accents = DetailRegion.interpolate(a.accents, b.accents, t) }
+    if fixedLighting == true { return g }
     if reefLook == .reefVivid {
       g.corals = CoralPatch.interpolate(a.corals, b.corals, t)
     }
@@ -127,6 +403,13 @@ final class Engine: @unchecked Sendable {
   let context: CIContext
   private init() {
     context = CIContext(options: [.workingColorSpace: space, .cacheIntermediates: false])
+  }
+  func canRender(_ grade: Grade) -> Bool {
+    guard kernel != nil, grade.detailMix?.valid != false else { return false }
+    if let mix = grade.detailMix, mix != .off, Self.detailKernel == nil { return false }
+    guard let layers = grade.colonies, !layers.isEmpty else { return true }
+    return Self.colonyKernel != nil && Self.reefSupport != nil && Self.flankKernel != nil
+      && layers.count <= Colony.limit && layers.allSatisfy(\.valid)
   }
   let kernel = CIColorKernel(
     source: """
@@ -376,7 +659,10 @@ final class Engine: @unchecked Sendable {
 
   // A tracked outline only selects the palette. The full-resolution texture
   // and visibility masks still protect fish, sand, highlights and dark water.
-  private func coralMask(_ patches: [CoralPatch]?, _ rect: CGRect) -> CIImage {
+  private func coralMask(
+    _ patches: [CoralPatch]?, _ rect: CGRect, excluding: [(CGRect, Double)] = [],
+    reserved: [[Double]] = []
+  ) -> CIImage {
     let blank = CIImage(color: .black).cropped(to: rect)
     guard let patches, !patches.isEmpty else { return blank }
     let scale = 480 / max(rect.width, rect.height)
@@ -387,15 +673,26 @@ final class Engine: @unchecked Sendable {
       bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue) else { return blank }
     ctx.setFillColor(red: 0, green: 0, blue: 0, alpha: 1)
     ctx.fill(CGRect(x: 0, y: 0, width: w, height: h))
-    ctx.setBlendMode(.lighten)
-    for patch in patches where patch.valid && patch.strength > 0 {
-      let path = patch.outline
-      ctx.setFillColor(red: patch.strength, green: 0, blue: 0, alpha: 1)
+    func fill(_ path: [Double], _ strength: Double) {
+      ctx.setFillColor(red: strength, green: 0, blue: 0, alpha: 1)
       ctx.addLines(between: stride(from: 0, to: path.count, by: 2).map {
         CGPoint(x: path[$0] * Double(w), y: (1 - path[$0 + 1]) * Double(h))
       })
       ctx.closePath()
       ctx.fillPath()
+    }
+    ctx.setBlendMode(.lighten)
+    for patch in patches where patch.valid && patch.strength > 0 {
+      fill(patch.outline, patch.strength)
+    }
+    ctx.setBlendMode(.darken)
+    // Partition before feathering. If two tracked outlines meet during a pan,
+    // the earlier selection keeps its branches and the later one yields.
+    for path in reserved { fill(path, 0) }
+    for (box, weight) in excluding {
+      ctx.setFillColor(red: 1 - weight, green: 0, blue: 0, alpha: 1)
+      ctx.fillEllipse(in: CGRect(x: box.minX * Double(w), y: (1-box.maxY) * Double(h),
+                                 width: box.width * Double(w), height: box.height * Double(h)))
     }
     guard let image = ctx.makeImage() else { return blank }
     let fit = CGAffineTransform(scaleX: rect.width / CGFloat(w), y: rect.height / CGFloat(h))
@@ -715,7 +1012,190 @@ final class Engine: @unchecked Sendable {
     ]) ?? image
   }
 
-  func filter(_ source: CIImage, _ g: Grade, _ split: Double = 0) -> CIImage {
+  // Red and green carry the near and distant support of the same school.
+  // Blue bounds a patterned surface. Max blending avoids double accents.
+  private func detailField(_ regions: [DetailRegion]?, _ rect: CGRect) -> CIImage {
+    let blank = CIImage(color: .black).cropped(to: rect)
+    guard let regions, !regions.isEmpty else { return blank }
+    let scale = 480 / max(rect.width, rect.height)
+    let w = max(1, Int((rect.width * scale).rounded()))
+    let h = max(1, Int((rect.height * scale).rounded()))
+    guard let ctx = CGContext(
+      data: nil, width: w, height: h, bitsPerComponent: 8, bytesPerRow: w * 4, space: space,
+      bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue) else { return blank }
+    ctx.setFillColor(red: 0, green: 0, blue: 0, alpha: 1)
+    ctx.fill(CGRect(x: 0, y: 0, width: w, height: h))
+    ctx.setBlendMode(.lighten)
+    for p in regions {
+      let near = min(1, max(0, (sqrt(p.w * p.h) - 0.034) / 0.045))
+      let fish = p.kind == .fish ? p.strength : 0
+      ctx.setFillColor(red: near * fish, green: (1 - near) * fish,
+                       blue: p.kind == .pattern ? p.strength : 0, alpha: 1)
+      let margin = p.kind == .fish ? 0.70 : 0.56
+      ctx.fillEllipse(in: CGRect(
+        x: (p.x - p.w * margin) * Double(w), y: (1 - p.y - p.h * margin) * Double(h),
+        width: p.w * margin * 2 * Double(w), height: p.h * margin * 2 * Double(h)))
+    }
+    guard let image = ctx.makeImage() else { return blank }
+    let fit = CGAffineTransform(scaleX: rect.width / CGFloat(w), y: rect.height / CGFloat(h))
+      .concatenating(CGAffineTransform(translationX: rect.minX, y: rect.minY))
+    return CIImage(cgImage: image).clampedToExtent().applyingGaussianBlur(sigma: 3)
+      .transformed(by: fit).cropped(to: rect)
+  }
+
+  // Silver fish can be brighter than the coral, with almost no red left.
+  // Compare high-frequency detail on the flank with the surrounding branches
+  // in the source. Use 8-bit channel differences, independent of the grade.
+  private static let flankKernel = CIColorKernel(source: """
+    kernel vec4 flanks(__sample fine, __sample field, __sample wide, __sample area) {
+      float grain = 255.0*fine.g;
+      float context = 255.0*field.g;
+      float relative = 1.0-smoothstep(0.58,0.85,(grain+1.0)/(context+1.0));
+      float quiet = 1.0-smoothstep(7.0,12.0,grain);
+      float blue = smoothstep(12.0,20.0,255.0*(wide.b-wide.g));
+      float red = 255.0*wide.r;
+      float dull = 1.0-smoothstep(7.0,15.0,red);
+      float shadow = 1.0-smoothstep(-9.0,-3.0,red-255.0*area.r);
+      float flank = max(relative,quiet)*smoothstep(8.0,11.0,context)*max(blue,max(dull,shadow));
+      float silver = blue*(1.0-smoothstep(10.0,20.0,red))
+                       *(1.0-smoothstep(207.0,218.0,255.0*wide.g));
+      return vec4(vec3(max(flank,silver)),1.0);
+    }
+    """)
+
+  // The tracked contour selects a single palette. Verify branch colour
+  // in the untreated source at display resolution, including between probes.
+  static let colonyKernel = CIColorKernel(source: """
+    kernel vec4 selectedColony(__sample base, __sample pixel, __sample avg, __sample wide, __sample area,
+                                __sample relief, __sample animals, __sample shape, __sample flanks,
+                                vec4 reference, vec4 tint,
+                                vec4 bounds, float split, float show) {
+      vec2 pos = (destCoord()-bounds.xy)/bounds.zw;
+      if (pos.x < split) return base;
+      pos.y = 1.0-pos.y;
+      float y = dot(base.rgb,vec3(0.2126,0.7152,0.0722));
+      float trace = relief.r+relief.g;
+      float axis = length(vec2(relief.r-relief.g,2.0*relief.b));
+      float texture = smoothstep(0.002,0.025,trace-axis);
+      float visible = smoothstep(0.08,0.25,y)*(1.0-0.65*smoothstep(0.94,1.0,y));
+      float water = smoothstep(0.088,0.19,wide.b-wide.g);
+      // Reject gaps and passing animals differing from the measured surface.
+      // The low end is relative to the selected branches, not to the scene.
+      float light = reference.x;
+      float floorG = min(pixel.g,min(avg.g,wide.g+0.044));
+      float floorB = min(pixel.b,min(avg.b,wide.b+0.040));
+      float silver = smoothstep(0.034,0.075,avg.b-avg.g)*(1.0-smoothstep(0.01,0.06,avg.r));
+      float blue = max(0.05,light+reference.y);
+      float surface = smoothstep(light*(0.85+0.08*silver),light*1.01,floorG)
+                    * smoothstep(blue*0.73,blue*0.88,floorB);
+      float hue = avg.g-avg.b;
+      float local = hue-(area.g-area.b);
+      float warm = max(smoothstep(0.028,0.104,hue+reference.y),
+                       smoothstep(0.031,0.106,local));
+      float dark = 1.0-smoothstep(-0.112,0.032,avg.g-area.g);
+      float red = smoothstep(0.012,0.10,avg.r-reference.z);
+      float tracked = smoothstep(0.035,0.30,max(animals.r,animals.g));
+      float flank = max(warm,max(red,dark));
+      float fish = max(tracked*smoothstep(0.01,0.2,flank),
+                       max(warm*max(dark,red),smoothstep(0.10,0.17,hue)));
+      fish = max(fish,animals.b*smoothstep(0.04,0.12,abs(local)));
+      fish = max(fish,smoothstep(0.51,0.88,flanks.g));
+      float branch = mix(1.0, surface, reference.w);
+      float clock = smoothstep(0.67,0.70,pos.x)*smoothstep(0.93,0.95,pos.y);
+      float mask = shape.r*branch*visible*(1.0-water)*(1.0-fish)*(1.0-clock)*texture;
+      if (show > 0.5) return vec4(vec3(mask),base.a);
+      vec3 chroma = tint.rgb-vec3(dot(tint.rgb,vec3(0.2126,0.7152,0.0722)));
+      float top = max(chroma.r,max(chroma.g,chroma.b));
+      float low = -min(chroma.r,min(chroma.g,chroma.b));
+      float room = min((1.0-y)/max(0.001,top),y/max(0.001,low));
+      vec3 target = vec3(y)+chroma*min(0.56,0.92*room);
+      return vec4(mix(base.rgb,target,mask*tint.a),base.a);
+    }
+    """)
+
+  static let detailKernel = CIColorKernel(source: """
+    vec3 detailColor(vec3 base, float y, vec3 automatic, vec4 selected) {
+      if (selected.a < 0.5) return automatic;
+      vec3 chroma = selected.rgb - vec3(dot(selected.rgb, vec3(0.2126,0.7152,0.0722)));
+      float top = max(0.001,max(chroma.r,max(chroma.g,chroma.b)));
+      float low = max(0.001,-min(chroma.r,min(chroma.g,chroma.b)));
+      float room = min((1.0-y)/top, y/low);
+      return vec3(y) + chroma*min(0.70,0.92*room) - base;
+    }
+    kernel vec4 colourDetails(__sample base, __sample p, __sample near, __sample wide,
+                              __sample area, __sample field, vec4 powers, vec4 other,
+                              vec4 nearTint, vec4 farTint, vec4 finTint, vec4 spotTint,
+                              vec4 bodyTint, vec4 barTint, vec4 waterTint,
+                              vec4 bounds, float split, float show) {
+      vec2 pos = (destCoord()-bounds.xy)/bounds.zw;
+      if (pos.x < split) return base;
+      float clock = smoothstep(0.67,0.70,pos.x)*(1.0-smoothstep(0.050,0.070,pos.y));
+      float y = dot(base.rgb,vec3(0.2126,0.7152,0.0722));
+      float safe = (1.0-clock)*smoothstep(0.055,0.19,y)*(1.0-smoothstep(0.72,0.94,y));
+      float hue = near.g-near.b;
+      float local = hue-(area.g-area.b);
+      float small = hue-(wide.g-wide.b);
+      float edge = abs(p.g-wide.g);
+      float light = smoothstep(0.18,0.45,area.r);
+      float red = smoothstep(0.009,0.086,near.r);
+      float pigment = max(smoothstep(-0.005,0.095,hue),smoothstep(0.025,0.14,local));
+      float warm = safe*pigment*smoothstep(-0.074,0.022,hue)
+                   *max(red,max(smoothstep(0.03,0.145,local),smoothstep(0.10,0.35,hue)));
+      // At a fish/branch crossing the neighbourhood can be orange while
+      // the source pixel is cyan or white. Do not carry the accent across.
+      warm *= smoothstep(-0.024,0.052,p.g-p.b)
+            * (1.0-smoothstep(0.047,0.14,max(0.0,p.g-near.g)));
+      // Bright fins have a pronounced blue deficit even when R is gone.
+      float fins = safe*smoothstep(0.21,0.43,hue)*smoothstep(0.30,0.50,near.g)
+                   *(1.0-smoothstep(0.20,0.36,near.b));
+      warm *= 1.0-fins;
+      float fish = field.r*warm;
+      float distant = min(1.0-field.r,field.g)*warm;
+      float contrast = max(-local,-2.0*small);
+      float blue = smoothstep(0.018,0.116,contrast)*smoothstep(0.008,0.074,-hue);
+      float spots = field.b*safe*blue*(1.0-smoothstep(0.12,0.24,area.b-area.g));
+      float body = field.b*safe*(1.0-blue)*smoothstep(-0.06,0.028,hue)
+                   *(1.0-smoothstep(0.50,0.73,area.g))*(1.0-smoothstep(0.045,0.14,edge));
+      float stripe = smoothstep(0.045,0.14,near.r)*smoothstep(0.83,0.985,near.b)
+                     *smoothstep(0.08,0.19,near.g-wide.g+0.55*(near.g-area.g));
+      float bars = safe*smoothstep(0.47,0.72,near.g)*smoothstep(0.078,0.22,near.g-area.g)
+                   *smoothstep(0.048,0.14,-hue)*max(stripe,smoothstep(-0.05,0.10,area.g-area.b))
+                   *(1.0-smoothstep(0.10,0.26,area.r));
+      float water = safe*smoothstep(0.092,0.265,-hue)*(1.0-smoothstep(0.015,0.09,near.r))
+                    *(1.0-smoothstep(0.012,0.065,abs(local)+abs(near.g-area.g)+edge))
+                    *(1.0-field.b)*(1.0-bars);
+      if (show >= 0.0) {
+        float m = show < 0.5 ? fish : (show < 1.5 ? distant : (show < 2.5 ? fins :
+          (show < 3.5 ? spots : (show < 4.5 ? body : (show < 5.5 ? bars : water)))));
+        return vec4(vec3(m),base.a);
+      }
+      // Roll off each delta near its endpoint before limiting the vector.
+      // A clipped blue channel must not disable the R/G shift inside a fin.
+      float texture = clamp(p.g-wide.g,-0.08,0.08);
+      float warmth = max(0.0,base.g-base.r);
+      vec3 delta = fish*powers.x*detailColor(base.rgb,y,
+                       vec3(0.39+warmth,-0.05,-0.17)+vec3(0.45*texture),nearTint)
+                 + distant*powers.y*detailColor(base.rgb,y,
+                       vec3(0.245+warmth,0.088,-0.032)+vec3(0.39*texture),farTint)
+                 + fins*powers.z*detailColor(base.rgb,y,vec3(0.18+warmth,-0.22,-0.05),finTint)
+                 + spots*powers.w*detailColor(base.rgb,y,vec3(-0.085,0.055,0.31),spotTint)
+                 + body*other.x*detailColor(base.rgb,y,
+                       vec3(0.163+warmth,0.029-0.06*light,-0.083)+vec3(0.52*texture),bodyTint)
+                 + bars*other.y*detailColor(base.rgb,y,vec3(y+0.045)-base.rgb,barTint)
+                 + water*other.z*detailColor(base.rgb,y,vec3(-0.064,-0.037,0.098),waterTint);
+      delta *= other.w;
+      vec3 room = mix(base.rgb,vec3(1.0)-base.rgb,step(vec3(0.0),delta));
+      delta *= smoothstep(vec3(0.0),max(abs(delta)*1.5,vec3(0.001)),max(room,vec3(0.0)));
+      vec3 ratio = abs(delta)/max(room,vec3(0.001));
+      float peak = max(ratio.r,max(ratio.g,ratio.b));
+      float gain = 1.0/max(1.0,peak+0.16*smoothstep(0.65,1.0,peak));
+      return vec4(clamp(base.rgb+gain*delta,0.0,1.0),base.a);
+    }
+    """)
+
+  func filter(
+    _ source: CIImage, _ g: Grade, _ split: Double = 0, mask: DetailChannel? = nil, colonyMask: UUID? = nil
+  ) -> CIImage {
     if split >= 1 { return source }
     let rect = source.extent
     let img = hideStamp(source, g.stamp)
@@ -738,8 +1218,61 @@ final class Engine: @unchecked Sendable {
         g.detail, g.exposure, split,
         rect.width, (g.light ?? .clear).vector, g.light?.blue ?? -1, g.light?.poolOfLight ?? 0,
       ])!
-    guard let light = g.light, let blue = light.blue else { return base }
     let area = cl.applyingGaussianBlur(sigma: scale * 15).cropped(to: rect)
+    func details(_ layer: CIImage) -> CIImage {
+      let mix = g.detailMix ?? .off
+      guard mix.valid, mix != .off || mask != nil || g.colonies != nil else { return layer }
+      let field = detailField(g.accents, rect)
+      var result = layer
+      if mask == nil, let colonies = g.colonies, let time = g.sampleTime,
+        colonies.contains(where: { $0.position(at: time) != nil }),
+        let samples = Self.reefSupport?.apply(
+          extent: rect, arguments: [field, avg, west, east, north, south, 0.0])
+      {
+        let relief = samples.clampedToExtent().applyingGaussianBlur(sigma: max(1, scale * 4.8))
+          .cropped(to: rect)
+        let difference = img.applyingFilter("CIDifferenceBlendMode",
+          parameters: [kCIInputBackgroundImageKey: avg]).clampedToExtent()
+        let nearDetail = difference.applyingGaussianBlur(sigma: scale * 2.25)
+        let farDetail = difference.applyingGaussianBlur(sigma: scale * 12.75)
+        // Extend protection from the smooth interior to fin and gill edges.
+        guard let flanks = Self.flankKernel?.apply(extent: rect,
+          arguments: [nearDetail, farDetail, wide, area])?.clampedToExtent()
+            .applyingFilter("CIMorphologyMaximum", parameters: [kCIInputRadiusKey: max(1, scale * 3)])
+            .applyingGaussianBlur(sigma: max(0.75, scale * 1.1)).cropped(to: rect)
+        else { return result }
+        var reserved = [[Double]]()
+        for colony in colonies {
+          guard let outline = colony.outline(at: time) else { continue }
+          defer { if colony.strength > 0 { reserved.append(outline) } }
+          if let colonyMask, colonyMask != colony.id { continue }
+          if colonyMask == nil && colony.strength == 0 { continue }
+          let color = colony.tint.rgb
+          let tint = CIVector(x: color.0, y: color.1, z: color.2, w: colony.weight(at: time) * g.amount)
+          let shape = coralMask([CoralPatch(id: 0, outline: outline, strength: 1)], rect,
+                                excluding: colony.occlusions(at: time), reserved: reserved)
+          let data = colony.contour
+          let sample = CIVector(x: data?.light ?? 0.5, y: data?.blue ?? 0,
+                                z: data?.red ?? 0, w: data == nil ? 0 : 1)
+          result = Self.colonyKernel?.apply(extent: rect, arguments: [
+            result, img, avg, wide, area, relief, field, shape, flanks, sample, tint, CIVector(cgRect: rect),
+            split, colonyMask == nil ? 0.0 : 1.0,
+          ]) ?? result
+          if colonyMask != nil { return result }
+        }
+      }
+      if colonyMask != nil { return CIImage(color: .black).cropped(to: rect) }
+      if mix == .off && mask == nil { return result }
+      return Self.detailKernel?.apply(extent: rect, arguments: [
+        result, img, avg, wide, area, field,
+        CIVector(x: mix.fish, y: mix.distant, z: mix.fins, w: mix.spots),
+        CIVector(x: mix.body, y: mix.bars, z: mix.water, w: g.amount),
+        mix.color(.fish), mix.color(.distant), mix.color(.fins), mix.color(.spots),
+        mix.color(.body), mix.color(.bars), mix.color(.water),
+        CIVector(cgRect: rect), split, Double(mask?.rawValue ?? -1),
+      ]) ?? result
+    }
+    guard let light = g.light, let blue = light.blue else { return details(base) }
     func restorePigment(_ layer: CIImage) -> CIImage {
       guard let animals = g.faunaPower, animals > 0,
         let seeds = Self.warmScales?.apply(extent: rect, arguments: [avg, west, east]) else { return layer }
@@ -752,15 +1285,15 @@ final class Engine: @unchecked Sendable {
         layer, img, avg, wide, area, scales, above, below, power, blue, light.green, split, rect.width,
       ]) ?? layer
     }
-    guard let look = g.reefLook else { return restorePigment(base) }
+    guard let look = g.reefLook else { return details(restorePigment(base)) }
     // The existing montage slider starts at 40%, matching the full video.
     let level = min(1, max(0, g.reefPower ?? 0.40))
     let strength = level <= 0.40 ? level / 0.40 : 1 + (level - 0.40) * 0.65
     let strengthInLight = strength * g.amount * (1 - light.poolOfLight) * (1 - light.dim)
     func finish(_ layer: CIImage) -> CIImage {
       let result = restorePigment(layer)
-      return g.vividFilm == true && look == .reefVivid
-        ? enrich(result, power: strengthInLight, split: split) : result
+      return details(g.vividFilm == true && look == .reefVivid
+        ? enrich(result, power: strengthInLight, split: split) : result)
     }
     // Only infer gold under a blue cast. Recorded colours are useful even
     // in clear shallow water. Suppress them in strong green ambient light.
@@ -801,6 +1334,7 @@ final class Engine: @unchecked Sendable {
   func composition(
     _ asset: AVAsset,
     local: (@Sendable (CIImage, Double) -> CIImage)? = nil,
+    mask: DetailChannel? = nil,
     state: @escaping @Sendable () -> (Grade, Double)
   )
     -> AVVideoComposition
@@ -811,7 +1345,7 @@ final class Engine: @unchecked Sendable {
       applyingCIFiltersWithHandler: { [self] request in
         let (grade, split) = state()
         let corrected = filter(
-          request.sourceImage, grade.resolved(at: request.compositionTime.seconds), split)
+          request.sourceImage, grade.resolved(at: request.compositionTime.seconds), split, mask: mask)
         request.finish(
           with: local?(corrected, request.compositionTime.seconds) ?? corrected, context: ctx)
       })

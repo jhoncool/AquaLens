@@ -137,7 +137,14 @@ import Foundation
     let legacy = ReelProposal(summary: "На рифе", ending: "fade", sound: false, shots: [scene(grade)])
     let coral = CoralPatch(id: 1, outline: [-0.1, 0.2, 0.3, 0.2, 0.2, 0.4], strength: 0.8)
     grade.curve?[0].corals = [coral]
+    let selection = Colony(tint: .violet, anchor: 2,
+      path: [ColonyKey(at: 2, x: 0.3, y: 0.7, w: 0.2, h: 0.1, exclusions: [68,118,84,130])],
+      contour: ColonyContour(points: [0.1,0, 1,0, 1,1, 0,1], light: 0.61, blue: 0.04, red: 0.02))
+    grade.colonies = [selection]
+    grade.curve?[0].accents = [DetailRegion(
+      id: 1, kind: .fish, x: 0.3, y: 0.4, w: 0.2, h: 0.3, strength: 0.5)]
     var cut = scene(grade)
+    cut.detailMix = DetailMix(fish: 0.31, tints: ["fish": .amber])
     let primary = Actor(
       name: "Рыба", box: cut.box, palette: "amber", accent: "warm", confidence: 85, strength: 0.72)
     let secondary = Actor(
@@ -166,10 +173,24 @@ import Foundation
       }, note: "Спокойный финал", changes: [], warnings: [])
     var options = ReelOptions()
     precondition(options.reefLook == .reefVivid)
+    precondition(options.previewGrade(cut, result: true).detailMix?.fish == 0.31)
+    precondition(options.previewGrade(cut, result: false).colonies == nil)
     precondition(options.previewGrade(cut, result: true).reefLook == .reefVivid)
     precondition(options.previewGrade(cut, result: true).vividFilm == true)
     precondition(options.previewGrade(cut, result: false).vividFilm != true)
     precondition(options.previewGrade(cut, result: false).reefLook == nil)
+    var fixedOptions = options
+    fixedOptions.adaptive = false
+    var moving = cut
+    moving.grade.curve?.append(GradeKey(
+      at: 2, scale: 0.5, warmth: 0.7, water: 0, contrast: 0, detail: 0, exposure: 0, cut: false,
+      accents: [DetailRegion(id: 1, kind: .fish, x: 0.7, y: 0.4, w: 0.2, h: 0.3, strength: 0.5)]))
+    let fixed = fixedOptions.previewGrade(moving, result: true).resolved(at: 1.5)
+    precondition(fixed.amount == grade.amount && fixed.warmth == grade.warmth)
+    precondition(abs(fixed.accents![0].x - 0.5) < 1e-6)
+    precondition(fixed.sampleTime == 1.5)
+    precondition(fixedOptions.previewGrade(moving, result: false).curve == nil)
+    precondition(options.previewGrade(moving, result: true).resolved(at: 1.5).warmth > fixed.warmth)
     var wreck = cut
     wreck.habitat = "wreck"
     precondition(options.previewGrade(wreck, result: true).reefLook == nil)
@@ -186,10 +207,11 @@ import Foundation
     v1["version"] = 1
     var oldOptions = v1["options"] as! [String: Any]
     oldOptions.removeValue(forKey: "reefLook")
+    oldOptions.removeValue(forKey: "detailMix")
     v1["options"] = oldOptions
     try JSONSerialization.data(withJSONObject: v1).write(to: url)
     let old = try SavedPlan.read(url)
-    precondition(old.options.reefLook == nil)
+    precondition(old.options.reefLook == nil && old.options.detailMix == nil)
     precondition(old.version == 1 && old.proposal.shots[0].actors == nil)
     let data = try JSONEncoder().encode(doc)
     precondition(!String(decoding: data, as: UTF8.self).contains(folder.lastPathComponent))
@@ -204,6 +226,10 @@ import Foundation
     precondition(copy.proposal.shots[0].grade == grade)
     let restored = copy.options.previewGrade(copy.proposal.shots[0], result: true)
     precondition(restored.resolved(at: 1).corals == [coral])
+    precondition(restored.colonies == [selection] && restored.detailMix == cut.detailMix)
+    var invalidMix = DetailMix()
+    invalidMix.spots = 1.5
+    precondition(!invalidMix.valid)
     precondition(copy.proposal.shots[0].accent == "warm")
     // Длинная поездка. Сохраняются и сцены после 30-й, и замечания к ним.
     var trip = plan

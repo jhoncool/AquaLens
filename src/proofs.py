@@ -7,7 +7,7 @@ import tempfile
 from PIL import Image
 
 from boards import compact
-from reel import FPS, zone_options
+from reel import FPS, freeze_lighting, zone_options
 
 
 def reef_look(shot, options):
@@ -38,6 +38,13 @@ def export_grade(shot, options):
     grade.pop("reefPower", None)
     grade.pop("faunaPower", None)
     grade.pop("vividFilm", None)
+    grade.pop("detailMix", None)
+    if options.get("grade", True) and options.get("zones", True):
+        mix = shot.get("detailMix") or options.get("detailMix")
+        if mix:
+            grade["detailMix"] = mix
+    else:
+        grade.pop("colonies", None)
     if look := reef_look(shot, options):
         grade.update(reefLook=look, reefPower=options.get("reefPower", .40))
         grade["vividFilm"] = look == "reefVivid"
@@ -45,7 +52,7 @@ def export_grade(shot, options):
     if not options.get("grade", True):
         grade["amount"] = 0.
     if not options.get("adaptive", True):
-        grade.pop("curve", None)
+        freeze_lighting(grade)
     return grade
 
 

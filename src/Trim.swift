@@ -42,6 +42,7 @@ private struct FullMap: Decodable {
     let zones: ZoneGuide
   }
   let tracks: [Window]?
+  let wholeTuning: WholeTuning?
 }
 
 private final class FullColor: @unchecked Sendable {
@@ -116,16 +117,17 @@ private final class FullColor: @unchecked Sendable {
     }
     guard args.count == 6 else { exit(2) }
     let asset = AVURLAsset(url: URL(fileURLWithPath: args[1]))
-    var options = try JSONDecoder().decode(Grade.self, from: Data(args[5].utf8))
+    let payload = args[5] == "-" ? FileHandle.standardInput.readDataToEndOfFile() : Data(args[5].utf8)
+    var options = try JSONDecoder().decode(Grade.self, from: payload)
     let stamp = options.stamp
     options.stamp = nil
     let grade = options
-    let data = try JSONDecoder().decode(CutInfo.self, from: Data(args[5].utf8))
-    let camera = try JSONDecoder().decode(CameraOptions.self, from: Data(args[5].utf8)).cameraPath
+    let data = try JSONDecoder().decode(CutInfo.self, from: payload)
+    let camera = try JSONDecoder().decode(CameraOptions.self, from: payload).cameraPath
     guard camera?.valid != false else { exit(2) }
     let start = Double(args[3])!
     let span = Double(args[4])!
-    guard Engine.shared.kernel != nil,
+    guard Engine.shared.canRender(grade),
       let session = AVAssetExportSession(
         asset: asset, presetName: AVAssetExportPresetAppleProRes422LPCM)
     else { exit(2) }
@@ -154,9 +156,13 @@ private final class FullColor: @unchecked Sendable {
     let data = FileHandle.standardInput.readDataToEndOfFile()
     var correction = try JSONDecoder().decode(Grade.self, from: data)
     let map = try JSONDecoder().decode(FullMap.self, from: data)
+    if let tuning = map.wholeTuning {
+      guard tuning.valid else { throw CocoaError(.fileReadCorruptFile) }
+      correction = tuning.apply(to: correction)
+    }
     correction.stamp = nil
     let url = URL(fileURLWithPath: dest)
-    guard Engine.shared.kernel != nil, let input = asset.tracks(withMediaType: .video).first
+    guard Engine.shared.canRender(correction), let input = asset.tracks(withMediaType: .video).first
     else { exit(2) }
     let local = try FullColor(asset, correction, map)
     let session = try exportSession(asset, correction, url, hevc: hevc, local: local.render)

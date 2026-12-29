@@ -125,6 +125,7 @@ struct Home: View {
             Text(look.label).tag(look)
           }
         }.pickerStyle(.menu)
+        Button("Только цвет · настроить слои…", action: s.editColor)
         Picker("Сжатие MP4", selection: $s.hevc) {
           Text("HEVC · компактно").tag(true)
           Text("H.264 · совместимость").tag(false)
@@ -243,6 +244,7 @@ struct Home: View {
           .secondary)
       }
       Spacer()
+      Button("Настроить цвет…", action: s.editColor)
       if s.proposal != nil {
         Button("Изменить план…", action: s.montageSettings)
       }
@@ -304,9 +306,12 @@ struct Home: View {
       s.needsResolveAccess = !AXIsProcessTrusted()
     }
     .onDrop(of: [UTType.fileURL], isTargeted: $s.dropping) { items in
-      guard !items.isEmpty, !s.editingReel, !s.analyzing else { return false }
+      guard !items.isEmpty, !s.editingColor, !s.editingReel, !s.analyzing else { return false }
       s.receiveDrop(items)
       return true
+    }
+    .sheet(isPresented: $s.editingColor) {
+      DetailEditor(s: s, scene: nil)
     }
     .sheet(isPresented: $s.editingReel) {
       MontageSheet(s: s).interactiveDismissDisabled(s.analyzing)
