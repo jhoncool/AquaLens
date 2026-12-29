@@ -15,7 +15,7 @@ from boards import Session
 from colorist import verify_label
 from discovery import validated_events, Window
 from finishing import edges, review_offsets
-from pacing import motion_run, school_run
+from pacing import motion_run, pace, school_run, settled_ending
 from subjects import Detail
 from omlx_session import MODEL, local_server, complete
 from pipeline import direction, prune_unconfirmed, story
@@ -112,6 +112,59 @@ class RhythmTests(unittest.TestCase):
             prune_unconfirmed(plan, {0,1,2} if uncertain else set(), session, self.stats)
             self.assertEqual(len(plan['shots']), 3 if keep else 2)
 
+    def test_only_unconfirmed_short_cutaway_between_encounters_is_removed(self):
+        detail = dict(source=0, start=0., span=2.8, focus='reef', actors=[],
+                      confidence=0, title='Деталь', event='Деталь')
+        animal = dict(detail, focus='single', confidence=80, actors=[dict(name='Рыба')])
+        for middle, candidates, prompt, remove in [
+            (detail, {1}, '', True), (detail, set(), '', False),
+            (detail, {1}, 'Покажи риф', False), (dict(detail, span=4.), {1}, '', False),
+            (dict(detail, confidence=73), {1}, '', False), (animal, {1}, '', False),
+        ]:
+            session = Session(dict(OPTS, prompt=prompt))
+            plan = dict(shots=[animal, middle, animal])
+            prune_unconfirmed(plan, candidates, session, self.stats)
+            self.assertEqual(len(plan['shots']), 2 if remove else 3)
+
+    def test_calm_ending_needs_a_real_camera_swing_and_a_spare_closeup(self):
+        hero = dict(source=0, start=0., span=7., center=4., confidence=88,
+                    focus='single', actors=[dict(name='Рыба')])
+        last = dict(hero, source=1, _motion=(2., 6.75))
+        stats = self.stats + [dict(_points=[Probe(i/4, COLOR) for i in range(40)])]
+        shots = [dict(hero, lead=True), hero, last]
+        points = stats[1]['_points']
+        points[28].movement = .5
+        self.assertIsNone(settled_ending(shots, stats))
+        points[29].movement = .5
+        self.assertEqual(settled_ending(shots, stats), 1)
+        for change in [dict(source=1), dict(lead=True), dict(actors=[]),
+                       dict(_motion=(1., 6.8)), dict(confidence=60)]:
+            self.assertIsNone(settled_ending([shots[0], dict(hero, **change), last], stats))
+        self.assertIsNone(settled_ending(shots[:2]+[dict(last, _motion=(1., 5.))], stats))
+        self.assertIsNone(settled_ending(shots[:2]+[dict(hero, lead=True), last], stats))
+        self.stats[0]['_points'][26].movement = .5
+        self.assertIsNone(settled_ending(shots, stats))
+
+    def test_ending_reorders_only_automatic_calm_shots_without_an_exit(self):
+        stats = [dict(duration=10., audio=True, dB=-28, _points=[Probe(i/4, COLOR) for i in range(40)])
+                 for _ in range(3)]
+        for p in stats[-1]['_points']:
+            p.activity = .7 if 2 <= p.at < 8 else 0
+            p.movement = .4 if p.at >= 8 else 0
+        samples = {i:(i-1, t, self.samples[i][2]) for i, t in enumerate((4., 4., 6.5), 1)}
+        events = {k:dict(self.events[3], event='observation', subject=name)
+                  for k, name in enumerate(('Скат', 'Мурена', 'Черепаха'), 1)}
+        reply = dict(lead=1, cuts=[dict(id=k, seconds=8) for k in samples])
+        for brief, calm, phase, order in [
+            ('', True, None, [0, 2, 1]), ('', False, None, [0, 1, 2]),
+            ('По порядку', True, None, [0, 1, 2]), ('', True, 'exit', [0, 1, 2]),
+        ]:
+            events[3]['phase'] = phase
+            plan = direction(stats, samples, events, stats, dict(OPTS, prompt=brief, calm=calm), reply)
+            self.assertEqual([s['source'] for s in plan['shots']], order)
+            self.assertEqual(plan['ending'], 'cut' if phase else 'fade')
+            self.assertTrue(plan['summary'].endswith(plan['shots'][-1]['title']))
+
     def test_colorist_noun_replaces_speculative_species(self):
         shot = dict(focus='single', habitat='reef', title='Рыба-попугай', subject='Рыба-попугай',
                     actors=[dict(name='Рыба у дна')])
@@ -138,7 +191,40 @@ class RhythmTests(unittest.TestCase):
         self.assertEqual(manual['shots'][0]['span'],6.)
         self.samples = {1:self.samples[1]}
         self.events = {1:self.events[1]}
-        self.assertEqual(self.make([1],lead=1)['shots'][0]['span'],6.)
+        self.assertEqual(self.make([1],lead=1)['shots'][0]['span'],7.5)
+
+    def test_equal_model_times_leave_room_for_moving_opening_lead_and_ending(self):
+        self.events[1].update(event='school', focus='school')
+        self.events[2].update(focus='single')
+        for k in (3, 4):
+            self.events[k].update(event='observation')
+        cuts = [dict(id=k, seconds=5) for k in self.samples]
+        shots = self.make(cuts, lead=2)['shots']
+        opening, lead, middle, closing = [s['span'] for s in shots]
+        self.assertGreater(opening, 6)
+        self.assertGreater(lead, 7)
+        self.assertGreater(middle, 6)
+        self.assertGreater(closing, middle+1)
+        manual = self.make(cuts, lead=2, prompt='По пять секунд на сцену')
+        self.assertEqual([s['frames'] for s in manual['shots']], [150]*4)
+        short = self.make(cuts, lead=2, seconds=12)
+        self.assertLessEqual(sum(s['frames'] for s in short['shots']), 12*30)
+        self.assertLessEqual(len(short['shots']), 3)
+        self.assertTrue(any(s.get('lead') for s in short['shots']))
+
+    def test_motion_can_outlast_a_closeup_without_an_action_label(self):
+        self.events[2].update(focus='single')
+        for p in self.stats[0]['_points']:
+            if 14 <= p.at <= 23:
+                p.activity = .8
+        rows = [dict(id=2, seconds=5)]
+        takes, runs = pace(rows, self.events, 2, self.samples, self.stats)
+        self.assertEqual(runs, {2:(14.,23.)})
+        self.assertGreater(takes[0]['seconds'], 10)
+        for changes in [dict(focus='reef', confidence=90), dict(focus='single', confidence=45)]:
+            self.events[2].update(changes)
+            _, runs = pace(rows, self.events, 2, self.samples, self.stats)
+            self.assertFalse(runs)
 
     def test_single_short_recording_not_padded(self):
         self.inputs[0]['duration'] = .8

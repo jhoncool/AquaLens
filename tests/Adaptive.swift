@@ -232,6 +232,18 @@ import Foundation
     }
     var vivid = school
     vivid.reefLook = .reefVivid
+    let neutral = field(CIColor(red: 0.54, green: 0.54, blue: 0.54))
+    let grey = read(engine.enrich(neutral, power: 1), 402)
+    precondition(grey[0] == grey[1] && grey[1] == grey[2] && grey[0] > 138)
+    let muted = field(CIColor(red: 0.37, green: 0.48, blue: 0.59))
+    let richer = read(engine.enrich(muted, power: 1, split: 0.5), 700)
+    precondition(richer[2] - richer[0] > 75 && abs(richer[2]+richer[0]-2*richer[1]) <= 2)
+    precondition(read(engine.enrich(muted, power: 1, split: 0.5), 402) == read(muted, 402))
+    let bright = field(CIColor(red: 0.987, green: 0.65, blue: 0.53))
+    precondition(read(engine.enrich(bright, power: 1), 402)[0] < 255)
+    for image in [field(.white), field(.black), field(CIColor(red: 1, green: 0.52, blue: 0))] {
+      precondition(read(engine.enrich(image, power: 1), 402) == read(image, 402))
+    }
     var soft = school
     soft.reefLook = .reefSoft
     let goldReef = pattern(2), coolReef = pattern(16)
@@ -364,6 +376,9 @@ import Foundation
     var film = vivid
     film.reefPower = 0.4
     precondition(read(engine.filter(goldReef, film), 402) == vividGold)
+    film.vividFilm = true
+    precondition(read(engine.filter(muted, film), 402) != read(engine.filter(muted, vivid), 402))
+    precondition(read(engine.filter(muted, film, 0.5), 402) == read(muted, 402))
     film.reefPower = 0
     precondition(read(engine.filter(goldReef, film), 402) == warmBase)
     // Changing only B/G within the same colony must never inject pink.
@@ -387,6 +402,30 @@ import Foundation
     clearBase.reefLook = nil
     precondition(read(engine.filter(goldReef, clear), 402) == read(engine.filter(goldReef, clearBase), 402))
     precondition(read(engine.filter(crimson, clear), 402)[0] > read(engine.filter(crimson, clearBase), 402)[0] + 5)
+    // A moving flank is green in the recording. The blurred region
+    // must never spread lime onto the neighbouring textured anemone.
+    var cast = clear
+    cast.light = SceneLight(green: 0.30, dim: 0, spot: 0, haze: 0, blue: 0)
+    cast.faunaPower = 0.85
+    cast.vividFilm = true
+    var plainCast = cast
+    plainCast.reefLook = nil
+    let anemone = pattern(-24, level: 151, red: 2)
+    for edge in [470, 480, 491] {
+      for side in [pattern(-86, level: 150, red: 1), lime] {
+        let border = side.cropped(to: CGRect(x: 0, y: 0, width: edge, height: 64))
+          .composited(over: anemone)
+        let corrected = engine.filter(border, cast)
+        let reference = engine.enrich(engine.filter(border, plainCast), power: plainCast.amount)
+        for x in (edge+1)...(edge+18) {
+          let p = read(corrected, x), q = read(reference, x)
+          precondition(p[1]-p[0] <= q[1]-q[0]+2, "Зелёная кайма на актинии у \(edge), x=\(x)")
+        }
+      }
+    }
+    let paleEdge = field(CIColor(red: 0, green: 0.88, blue: 0.70))
+    let palePixel = read(engine.filter(paleEdge, cast), 402)
+    precondition(palePixel[1]-palePixel[0] <= 6, "Зелёная кромка на блике \(palePixel)")
     let touching = crimson.cropped(to: CGRect(x: 0, y: 0, width: 480, height: 64))
       .composited(over: azure)
     for (channel, x) in [(0, 402), (2, 542)] {

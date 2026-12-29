@@ -7,29 +7,25 @@ from survey import risk
 ACTION = {'feeding', 'interaction', 'hunt', 'passing', 'turn', 'appearance'}
 
 
-def duration(event, *, lead=False, solo=False, opening=False, closing=False):
+def duration(event, *, lead=False, solo=False, closing=False):
     """Ориентир в секундах до проверки доступного непрерывного интервала."""
     kind = event['event']
     if kind in ('feeding', 'interaction', 'hunt'):
-        seconds = 7.5
+        seconds = 9.5
     elif kind in ACTION or kind == 'school':
-        seconds = 5.5
+        seconds = 7.5
     elif kind == 'detail':
-        seconds = 3.6
+        seconds = 6. if event.get('focus') == 'single' else 4.5
     elif event.get('focus') == 'single':
-        seconds = 4.8
+        seconds = 6.8
     else:
-        seconds = 4.
+        seconds = 5.5
     if event['confidence'] < 65:
         seconds = 3.2
-    elif solo:
+    elif solo or lead:
         seconds += 2.
-    elif lead:
-        seconds += 1.5
     elif closing:
-        seconds += 1.
-    elif opening and kind not in ACTION:
-        seconds = min(seconds, 3.5)
+        seconds += 1.5
     return seconds
 
 
@@ -58,6 +54,38 @@ def sequence(rows, samples, events, stats, lead, calm):
     if quality(rows[best]) > quality(rows[0]) + 18:
         rows.insert(0, rows.pop(best))
     return rows, lead
+
+
+def tail_room(shot):
+    end = shot['start'] + shot['span']
+    return end - max(shot['center'], shot.get('_motion', (0., 0.))[1])
+
+
+def settled_ending(shots, stats):
+    """Если действие упирается в резкую панораму, завершаем другой встречей."""
+    last = shots[-1]
+    if len(shots) < 3 or tail_room(last) >= 1.5 or '_motion' not in last:
+        return None
+    end = last['start'] + last['span']
+    edge = [p for p in stats[last['source']]['_points'] if end-.5 <= p.at <= end+.5]
+    if not any(b.at-a.at <= .4 and min(risk(a), risk(b)) > 1.2 for a, b in zip(edge, edge[1:])):
+        return None
+    # Оставляем вступление и главную сцену на месте, а время внутри
+    # каждого дубля по-прежнему должно идти только вперёд.
+    seen = {last['source']}
+    for i in range(len(shots)-2, 0, -1):
+        s = shots[i]
+        if s['source'] in seen:
+            continue
+        seen.add(s['source'])
+        if (s.get('lead') or not s['actors'] or s['focus'] != 'single'
+                or s['confidence'] < 70 or tail_room(s) < 1.5 or s['span'] < 4):
+            continue
+        end = s['start'] + s['span']
+        tail = [p for p in stats[s['source']]['_points'] if end-1 <= p.at < end]
+        if len(tail) >= 3 and max(map(risk, tail)) < .6:
+            return i
+    return None
 
 
 def motion_run(points, at):
@@ -114,9 +142,10 @@ def action_run(key, events, samples, points):
     related = [(t, events[k]) for k, (v, t, _) in samples.items()
                if v == src and abs(t-at) <= 12 and events[k]['confidence'] >= 65
                and family & repeat_family(events, k)]
-    if not any(ev['event'] in ACTION or ev['event'] == 'school' for _, ev in related):
-        return None
     measured = motion_run(points, at)
+    if not any(ev['event'] in ACTION or ev['event'] == 'school' for _, ev in related):
+        event = events[key]
+        return measured if event.get('focus') == 'single' and event['confidence'] >= 70 else None
     entries = [t for t, ev in related if ev.get('phase') == 'entry' and t <= at]
     exits = [t for t, ev in related if ev.get('phase') == 'exit' and t >= at]
     if not entries or not exits:
@@ -154,12 +183,12 @@ def pace(rows, events, lead, samples, stats):
     for i, row in enumerate(rows):
         key = row['id']
         event = events[key]
-        target = duration(event, lead=key == lead, solo=len(rows) == 1,
-                          opening=i == 0, closing=i == len(rows)-1)
-        # Модель может выделить длинное действие. Не даём случайным 2 или
-        # 15 секундам превратить все наблюдения в мелькание либо ожидание.
+        target = duration(event, lead=key == lead, solo=len(rows) == 1, closing=i == len(rows)-1)
+        # Даже если режиссёр прислал всем планам по пять секунд, оставляем
+        # время на героя и завершение действия. При одном плане склеек нет.
         requested = row.get('seconds', target)
-        length = max(min(6., max(3., target*.75)), min(target*1.4, requested))
+        floor = min(6., max(3., target*.75)) if len(rows) == 1 else max(3., target*.90)
+        length = max(floor, min(target*1.4, requested))
         phase = event.get('phase')
         anchor = {'entry': .30, 'exit': .67}.get(phase, .5)
         if phase is None and event['event'] == 'appearance':

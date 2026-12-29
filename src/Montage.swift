@@ -26,6 +26,7 @@ struct ReelOptions: Codable, Equatable {
     if !grade { value.amount = 0 }
     if !adaptive { value.curve = nil }
     value.reefLook = result && grade && zones && cut.habitat != "wreck" ? reefLook : nil
+    value.vividFilm = value.reefLook == .reefVivid
     value.reefPower = value.reefLook == nil ? nil : reefPower
     value.faunaPower = value.reefLook == nil ? nil : subjectPower
     return value

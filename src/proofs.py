@@ -37,8 +37,10 @@ def export_grade(shot, options):
     grade.pop("reefLook", None)
     grade.pop("reefPower", None)
     grade.pop("faunaPower", None)
+    grade.pop("vividFilm", None)
     if look := reef_look(shot, options):
         grade.update(reefLook=look, reefPower=options.get("reefPower", .40))
+        grade["vividFilm"] = look == "reefVivid"
         grade["faunaPower"] = options.get("subjectPower", .85)
     if not options.get("grade", True):
         grade["amount"] = 0.

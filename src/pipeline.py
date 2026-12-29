@@ -10,7 +10,7 @@ from boards import Session, array, integer
 from director import assemble, audio_level, caption, contact_sheets
 from discovery import discover, EVENTS
 from reel import FPS, box, report
-from pacing import duration, pace, sequence
+from pacing import duration, pace, sequence, settled_ending, tail_room
 from survey import risk
 from encounters import balance, fallback_cut, film_limits, priorities, rapid_window
 from colorist import overlaps, colorize
@@ -128,13 +128,18 @@ def direction(inputs, samples, events, stats, options, reply):
     hero['lead'] = True
     plan['hero'] = hero['actors'][0]['name'] if hero['actors'] else hero['subject']
     if automatic:
-        last = plan['shots'][-1]
         # Не затемняем уход героя или последний видимый кадр встречи.
         for shot, key in zip(plan['shots'], keys):
             if key in runs:
                 shot['_motion'] = runs[key]
-        finish = last.get('_motion', (0., last['center']))[1]
-        room = last['start'] + last['span'] - max(last['center'], finish)
+        shots = plan['shots']
+        if options.get('calm', True) and events[keys[-1]].get('phase') != 'exit':
+            closing = settled_ending(shots, stats)
+            if closing is not None and events[keys[closing]].get('phase') != 'exit':
+                shots.append(shots.pop(closing))
+                keys.append(keys.pop(closing))
+                plan['summary'] = ' → '.join(s['title'] for s in (shots[0], shots[-1]))[:180]
+        room = tail_room(shots[-1])
         plan['ending'] = 'cut' if room < 1.5 or events[keys[-1]].get('phase') == 'exit' else 'fade'
         plan['sound'] = any(inputs[s['source']]['audio'] and
                             stats[s['source']].get('dB') is not None and
@@ -219,6 +224,12 @@ def prune_unconfirmed(plan, candidates, session, stats):
     for i, s in enumerate(shots):
         if not (0 < i < len(shots)-1 and i in candidates and not s.get('lead')):
             keep.append(s)
+            continue
+        if (not s['actors'] and s.get('confidence') == 0 and s.get('event') == EVENTS['detail']
+                and s['span'] < 4 and all(other['actors'] and other['confidence'] >= 70
+                                         for other in (shots[i-1], shots[i+1]))):
+            session.warnings.append(
+                f'Запись № {s["source"]+1}. Между встречами пропущена короткая неподтверждённая деталь.')
             continue
         if (not s['actors'] and s.get('confidence') == 0
                 and any(not other['actors'] and other['focus'] == 'reef'

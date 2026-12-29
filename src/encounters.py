@@ -20,8 +20,10 @@ def film_limits(options, sources, wanted=None):
     # В быстром режиме нет предварительных оценок. Для полного режима важны
     # и число файлов, и сколько из них содержат уверенно распознанные встречи.
     different = sources if wanted is None else len(wanted)
-    seconds = min(seconds, max(45, 5*different))
-    count = min(MAX_SCENES, max(8, different, math.ceil(.8*sources)+2), max(1, seconds//3))
+    # Оставляем место для наблюдения за каждой встречей. При коротком
+    # лимите сокращаем число склеек ещё до распределения времени.
+    seconds = min(seconds, max(45, 7*different))
+    count = min(MAX_SCENES, max(8, different, math.ceil(.8*sources)+2), max(1, seconds//4))
     return seconds, count
 
 

@@ -44,6 +44,9 @@ def measurements(ref, test):
     push = np.mean(extra[sea]) if sea.mean() >= .045 else 0.
     clipped = (z > .977) | (z < .018)
     original = (y > .977) | (y < .018)
+    # Bright water can lose a whole gradient in blue long before luminance
+    # clips. Count only newly saturated values in each frame and channel.
+    channel_clip = ((test > .995) & (ref < .98)).mean(axis=(1, 2)).max()
     bright = (y > .68) & (np.ptp(ref, axis=3) < .108)
     tinted = (np.ptp(test,axis=3) > .225) & bright
     # A few silver scales can be the only near-neutral part in open water.
@@ -70,7 +73,8 @@ def measurements(ref, test):
     drift = np.mean(z-y, axis=(1,2))
     return {k: round(float(v),5) for k,v in dict(
         shift=delta.mean(), detail=np.percentile(delta,99.9), water=kept,
-        clipped=(clipped.mean()-original.mean()), whiteCast=tinted.mean(), yellow=warm.mean(),
+        clipped=(clipped.mean()-original.mean()), channelClip=channel_clip,
+        whiteCast=tinted.mean(), yellow=warm.mean(),
         bluePush=push, neutralLoss=fraction, orangeLoss=loss, violetLoss=violet_loss,
         light=np.max(abs(drift)), variation=np.ptp(drift),
         contrast=(np.std(z)/max(.001,np.std(y)))).items()}
@@ -79,7 +83,7 @@ def measurements(ref, test):
 def reject(m):
     if m['light'] > .135 or m['variation'] > .116:
         return 'exposure'
-    if m['clipped'] > .018 or m['whiteCast'] > .035:
+    if m['clipped'] > .018 or m['channelClip'] > .05 or m['whiteCast'] > .035:
         return 'clipping'
     if m['yellow'] > .023:
         return 'yellow'

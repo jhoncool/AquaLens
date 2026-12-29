@@ -121,10 +121,13 @@ import Foundation
     var options = ReelOptions()
     precondition(options.reefLook == .reefVivid)
     precondition(options.previewGrade(cut, result: true).reefLook == .reefVivid)
+    precondition(options.previewGrade(cut, result: true).vividFilm == true)
+    precondition(options.previewGrade(cut, result: false).vividFilm != true)
     precondition(options.previewGrade(cut, result: false).reefLook == nil)
     var wreck = cut
     wreck.habitat = "wreck"
     precondition(options.previewGrade(wreck, result: true).reefLook == nil)
+    precondition(options.previewGrade(wreck, result: true).vividFilm != true)
     options.zones = false
     precondition(options.previewGrade(cut, result: true).reefLook == nil)
     options.zones = true

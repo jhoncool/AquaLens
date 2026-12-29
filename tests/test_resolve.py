@@ -296,6 +296,19 @@ class MixerTests(unittest.TestCase):
         bad[:,0:1,:,:] = 1.
         self.assertEqual(review.reject(review.measurements(ref,bad)),'clipping')
 
+    def test_water_gradient_can_clip_in_blue_alone(self):
+        ref = np.full((3, 20, 60, 3), (.18, .62, .84), np.float32)
+        ref[1, :2, :, 2] = np.linspace(.91, .97, 60)
+        bright = ref.copy()
+        bright[..., 2] += .025
+        bright[1, :2, :, 2] = 1.
+        measured = review.measurements(ref, bright)
+        self.assertEqual(measured['clipped'], 0.)
+        self.assertEqual(review.reject(measured), 'clipping')
+        # An already clipped reflection does not veto a colour change elsewhere.
+        ref[1, :2, :, 2] = 1.
+        self.assertIsNone(review.reject(review.measurements(ref, bright)))
+
     def test_never_use_cloud_for_private_proofs(self):
         with patch.dict(os.environ,{'AQUALENS_AGENT':'other'}), self.assertRaises(ValueError):
             review.choose(Path('/no-media'))

@@ -72,6 +72,8 @@ struct Grade: Equatable, Codable {
   var reefLook: ReefLook? = nil
   var reefPower: Double? = nil
   var faunaPower: Double? = nil
+  // Set by montage previews and exports. A standalone reef look stays local.
+  var vividFilm: Bool? = nil
   var amount: Double = 1
   var warmth: Double = 0
   var water: Double = 0
@@ -549,6 +551,15 @@ final class Engine: @unchecked Sendable {
       float visible = smoothstep(0.12,0.35,max(avg.r,avg.g))
                     *(1.0-smoothstep(0.61,0.86,y));
       float confirmed = measuredPower*texture*side*visible*ridge*smoothstep(0.23,0.70,evidence-other);
+      // The coarse patch can be a warm fish recorded almost entirely in G.
+      // Its blurred footprint must not colour the textured reef next to it.
+      // Require green in the fine detail at this position as well.
+      // If R is at the noise floor we cannot distinguish lime from amber.
+      float green = avg.g-max(avg.r,avg.b);
+      float limeSupport = smoothstep(0.086,0.176,green)
+                        * smoothstep(0.19,0.34,green/max(0.20,avg.g))
+                        * smoothstep(0.025,0.14,avg.r);
+      confirmed *= mix(1.0,limeSupport,dominant.g/max(0.001,evidence-other));
       color = mix(color,clamp(measured,0.0,1.0),min(1.0,confirmed));
       // Neutralise the cyan fringe on pale tips without lifting the sand.
       float tips = smoothstep(0.52,0.78,y)*(1.0-smoothstep(0.94,1.0,y));
@@ -635,7 +646,10 @@ final class Engine: @unchecked Sendable {
       float excessGreen = max(0.0,min(base.g-base.r,base.g-base.b));
       float glint = smoothstep(0.583,0.764,y)*smoothstep(0.012,0.072,hue)
                   *(1.0-smoothstep(0.138,0.213,excessGreen));
-      result += vec3(0.88,-0.256,0.025)*min(0.158,excessGreen)*glint*pale*power;
+      // Under a green cast even the highlights on a pale surface may
+      // have lost red. Avoid a green seam where the midtone mask tapers.
+      float spill = greenLight*(1.0-smoothstep(0.045,0.18,near.r));
+      result += vec3(0.88,-0.256,0.025)*min(0.158,excessGreen)*glint*max(spill,pale)*power;
       // A passing fin can shade a pale branch enough to defeat the
       // highlight check. Look for neighbouring scales with a stronger
       // loss of blue before adding orange on a reflective surface.
@@ -674,6 +688,33 @@ final class Engine: @unchecked Sendable {
       return vec4(clamp(result,0.0,1.0),base.a);
     }
     """)
+  // Finish the corrected colours together. A gentle S-curve separates
+  // midtones, then expand chroma around luminance with a shared RGB limit.
+  // Independent channel clipping would rotate the hue of fins and water.
+  private static let vividFinish = CIColorKernel(source: """
+    kernel vec4 vividFinish(__sample p, float power, float split, float width) {
+      if (destCoord().x < width*split) return p;
+      float y = dot(p.rgb,vec3(0.2126,0.7152,0.0722));
+      float hi = max(p.r,max(p.g,p.b));
+      float lo = min(p.r,min(p.g,p.b));
+      float chroma = hi-lo;
+      float mid = smoothstep(0.065,0.31,y)*(1.0-smoothstep(0.67,0.93,y));
+      float tone = clamp(0.31*(y-0.40)+0.012,-0.047,0.062);
+      float lift = tone*mid*smoothstep(0.0,0.13,mix(lo,1.0-hi,step(0.0,tone)));
+      float gain = 0.48*smoothstep(0.015,0.090,chroma)*(1.0-smoothstep(0.21,0.64,chroma));
+      float room = min((1.0-hi-lift)/max(0.001,hi-y),(lo+lift)/max(0.001,y-lo));
+      vec3 boost = (p.rgb-vec3(y))*max(0.0,min(mid*gain,0.82*room));
+      return vec4(clamp(p.rgb+power*(vec3(lift)+boost),0.0,1.0),p.a);
+    }
+    """)
+
+  func enrich(_ image: CIImage, power: Double, split: Double = 0) -> CIImage {
+    guard power > 0 else { return image }
+    return Self.vividFinish?.apply(extent: image.extent, arguments: [
+      image, min(1, power), split, image.extent.width,
+    ]) ?? image
+  }
+
   func filter(_ source: CIImage, _ g: Grade, _ split: Double = 0) -> CIImage {
     if split >= 1 { return source }
     let rect = source.extent
@@ -699,7 +740,7 @@ final class Engine: @unchecked Sendable {
       ])!
     guard let light = g.light, let blue = light.blue else { return base }
     let area = cl.applyingGaussianBlur(sigma: scale * 15).cropped(to: rect)
-    func finish(_ layer: CIImage) -> CIImage {
+    func restorePigment(_ layer: CIImage) -> CIImage {
       guard let animals = g.faunaPower, animals > 0,
         let seeds = Self.warmScales?.apply(extent: rect, arguments: [avg, west, east]) else { return layer }
       let scales = seeds.clampedToExtent().applyingGaussianBlur(sigma: scale * 7).cropped(to: rect)
@@ -711,11 +752,16 @@ final class Engine: @unchecked Sendable {
         layer, img, avg, wide, area, scales, above, below, power, blue, light.green, split, rect.width,
       ]) ?? layer
     }
-    guard let look = g.reefLook else { return finish(base) }
+    guard let look = g.reefLook else { return restorePigment(base) }
     // The existing montage slider starts at 40%, matching the full video.
     let level = min(1, max(0, g.reefPower ?? 0.40))
     let strength = level <= 0.40 ? level / 0.40 : 1 + (level - 0.40) * 0.65
     let strengthInLight = strength * g.amount * (1 - light.poolOfLight) * (1 - light.dim)
+    func finish(_ layer: CIImage) -> CIImage {
+      let result = restorePigment(layer)
+      return g.vividFilm == true && look == .reefVivid
+        ? enrich(result, power: strengthInLight, split: split) : result
+    }
     // Only infer gold under a blue cast. Recorded colours are useful even
     // in clear shallow water. Suppress them in strong green ambient light.
     let power = strengthInLight * min(1, blue / 0.13)
