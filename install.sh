@@ -8,6 +8,17 @@ if [[ -L "$target" ]] || { [[ -e "$target" ]] && [[ "$(plutil -extract CFBundleI
     exit 1
 fi
 
+# Only the local checkout can opt in to signing the installed app. A test
+# build, a new clone and the user's global Git settings don't select a key.
+identity=""
+if [[ -e .git ]]; then
+    identity="$(git config --local --no-includes --get --default '' aqualens.signingIdentity)"
+    if [[ -n "$identity" && ! "$identity" =~ ^[[:xdigit:]]{40}$ ]]; then
+        echo "Проверь отпечаток сертификата в локальной настройке aqualens.signingIdentity." >&2
+        exit 1
+    fi
+fi
+
 # Сборка сразу во временной скрытой папке. Не оставляем ещё один
 # пакет приложения в проекте, который мог бы появиться в поиске macOS.
 stage="$(mktemp -d /Applications/.AquaLens.XXXXXXXX)"
@@ -22,6 +33,15 @@ codesign --verify --deep --strict "$stage/AquaLens.app"
 if [[ "$(plutil -extract CFBundleIdentifier raw "$stage/AquaLens.app/Contents/Info.plist")" != local.aqualens.editor ]]; then
     echo "У собранной программы другой идентификатор. Установка остановлена." >&2
     exit 1
+fi
+if [[ -n "$identity" ]]; then
+    # Sign inside out. If the selected identity is unavailable, leave the
+    # installed version in place.
+    for item in "$stage/AquaLens.app/Contents/MacOS/Trim" "$stage/AquaLens.app"; do
+        codesign --force --sign "$identity" --timestamp=none "$item"
+        codesign --verify --strict -R="certificate leaf = H\"$identity\"" "$item"
+    done
+    codesign --verify --deep --strict "$stage/AquaLens.app"
 fi
 
 # Подменяем пакет целиком. При ошибке замены старая версия остаётся на месте.
