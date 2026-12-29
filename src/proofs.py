@@ -26,6 +26,10 @@ def zones_for(shot, options):
         if shot.get(name):
             hints[name] = shot[name]
     zones = zone_options(hints, shot["center"], options)
+    if (shot.get("turtleLook") in ("seabed", "shell") and options.get("grade", True)
+            and shot["focus"] == "single" and shot["box"] and len(hints.get("actors", [])) <= 1
+            and zones["subjectPower"] > 0 and all(a["strength"] > 0 for a in hints.get("actors", []))):
+        zones["turtleLook"] = shot["turtleLook"]
     if reef_look(shot, options):
         # Keep actor tracks but never apply a second tint over the new mask.
         zones["reefPower"] = 0.

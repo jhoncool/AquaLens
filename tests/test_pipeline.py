@@ -221,6 +221,22 @@ class GradingTests(unittest.TestCase):
         self.assertNotIn("reefLook", export_grade(s, opts))
         self.assertEqual(zones_for(s, opts)["reefPower"], .27)
 
+    def test_turtle_look_is_per_cut_and_respects_switches(self):
+        s = shot()
+        s.update(title="Черепаха", actors=s["actors"][:1], box=[.1, .2, .7, .8])
+        self.assertNotIn("turtleLook", zones_for(s, OPTS))
+        for look in ("seabed", "shell"):
+            s["turtleLook"] = look
+            self.assertEqual(zones_for(s, OPTS)["turtleLook"], look)
+            self.assertNotIn("turtleLook", export_grade(s, OPTS))
+            self.assertIsNone(zones_for(s, dict(OPTS, zones=False)))
+            self.assertNotIn("turtleLook", zones_for(s, dict(OPTS, grade=False)))
+            self.assertNotIn("turtleLook", zones_for(s, dict(OPTS, subjectPower=0)))
+            self.assertEqual(s["turtleLook"], look)
+        for invalid in (dict(focus="school"), dict(box=[]), dict(turtleLook="other"),
+                        dict(actors=s["actors"] * 2), dict(actors=[dict(s["actors"][0], strength=0)])):
+            self.assertNotIn("turtleLook", zones_for(dict(s, **invalid), OPTS))
+
     def test_grade_switches_leave_plan_intact(self):
         s = shot()
         s["grade"]["curve"] = [dict(at=4., scale=.5)]

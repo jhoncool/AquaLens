@@ -236,6 +236,49 @@ class ProofFrames(unittest.TestCase):
 
 
 class MixerTests(unittest.TestCase):
+    def test_explicit_scene_grade_is_kept_without_a_second_colour_vote(self):
+        with TemporaryDirectory() as directory:
+            folder = Path(directory)
+            (folder / 'proof').mkdir()
+            Image.new("RGB", (1920, 1080), (29, 91, 107)).save(folder / 'proof/A-0-0.png')
+            row = dict(samples=[0], keepBase=True)
+            outline, sheet, result = review.compare(folder, 0, row, 'ABCE')
+            self.assertEqual(outline['letters'], ['A'])
+            self.assertEqual(result['order'], ['A'])
+            self.assertIsNone(sheet)
+            self.assertIn('черепахи', result['note'])
+            (folder / 'job.json').write_text(json.dumps(dict(clips=[row])))
+            with patch.dict(os.environ, AQUALENS_AGENT="qwen"), \
+                    patch.object(review, 'local_server') as server, patch.object(review, 'ask') as ask:
+                self.assertEqual(review.choose(folder)['choices'], ['A'])
+                server.assert_not_called()
+                ask.assert_not_called()
+
+    def test_mixed_plan_only_votes_on_unlocked_scenes(self):
+        def decide(_prompt, rows, sheets, parse, **kwargs):
+            self.assertEqual(len(sheets), 1)
+            self.assertEqual([row["id"] for row in json.loads(rows)], [2])
+            return parse(dict(shots=[dict(id=2, order=["E", "A"], note="Контраст")]))
+
+        with TemporaryDirectory() as directory:
+            folder = Path(directory)
+            (folder / 'proof').mkdir()
+            locked = dict(samples=[0], keepBase=True)
+            clips = [locked, dict(samples=[0]), locked]
+            (folder / 'job.json').write_text(json.dumps(dict(clips=clips)))
+            for i, clip in enumerate(clips):
+                for key in ('A' if clip.get('keepBase') else 'AE'):
+                    image = Image.new('RGB', (1920, 1080), (25, 82, 114))
+                    level = 110 if key == 'A' else 132
+                    image.paste((65, level, 151), (0, 0, 960, 1080))
+                    image.save(folder / 'proof' / f'{key}-{i}-0.png')
+            with patch.dict(os.environ, AQUALENS_AGENT="qwen"), \
+                    patch.object(review, 'local_server', return_value=nullcontext(False)), \
+                    patch.object(review, 'ask', side_effect=decide):
+                verdict = review.choose(folder, versions='AE')
+            self.assertEqual(verdict['choices'], ['A', 'E', 'A'])
+            self.assertEqual([bool(row.get('reviewed')) for row in verdict['shots']], [False, True, False])
+
     def test_no_reconstruction_for_complete_or_green_signals(self):
         for color in [(80,115,144),(0,124,68),(5,5,5)]:
             self.assertIsNone(media.mixer(np.full((32,32,3),color,np.uint8)))

@@ -107,6 +107,7 @@ struct ReelProposal: Codable {
     let photo: Bool
     var grade: Grade
     var detailMix: DetailMix? = nil
+    var turtleLook: TurtleLook? = nil
     var actors: [Actor]? = nil
     var habitat: String? = nil
     var layers: [ColorPart]? = nil
@@ -114,6 +115,19 @@ struct ReelProposal: Codable {
     var confidence: Int?
     var lead: Bool?
     var conditions: [String]?
+
+    var supportsTurtleLook: Bool {
+      focus == "single" && box.count == 4 && (actors?.count ?? 0) <= 1 && grade.amount > 0
+    }
+
+    // The label suggests a control, never an automatic colour change.
+    var showsTurtleLooks: Bool {
+      guard supportsTurtleLook else { return false }
+      let names = [title, subject ?? "", actors?.first?.name ?? ""]
+      return turtleLook != nil || names.contains {
+        $0.localizedCaseInsensitiveContains("черепах") || $0.localizedCaseInsensitiveContains("turtle")
+      }
+    }
   }
   let summary, ending: String
   let sound: Bool
@@ -177,7 +191,12 @@ struct ScenePreview: View {
           .clipShape(RoundedRectangle(cornerRadius: 5))
       }
       VStack(alignment: .leading, spacing: 5) {
-        Text(shot.title).fontWeight(.medium).lineLimit(1).help(shot.title)
+        HStack(spacing: 6) {
+          Text(shot.title).fontWeight(.medium).lineLimit(1).help(shot.title)
+          if let look = shot.turtleLook {
+            Text(look.title).font(.caption.bold()).foregroundStyle(aqua).fixedSize()
+          }
+        }
         Text(
           String(
             format: "№%d · %02d:%02d · %@ %.1f с", shot.source + 1, Int(shot.start) / 60,

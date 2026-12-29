@@ -1,4 +1,5 @@
 """Blind comparison of Resolve proofs by the local model, with measurable vetoes."""
+from contextlib import nullcontext
 import json
 import os
 from pathlib import Path
@@ -148,6 +149,8 @@ def focus(samples):
 
 
 def compare(folder, index, row, versions):
+    if row.get("keepBase"):
+        versions = "A"
     samples = {k: np.stack([small(proof(folder,k,index,j)) for j in range(len(row['samples']))])
                for k in versions}
     metrics = {k:measurements(samples['A'],v) for k,v in samples.items() if k != 'A'}
@@ -167,7 +170,8 @@ def compare(folder, index, row, versions):
     pos,rect = warm_focus(samples['A']) or anchor or focus(samples)
     result['detail'] = [pos,*rect]
     if len(keys) == 1:
-        result['note'] = 'По контрольным пробам оставлена основа.'
+        result['note'] = ('Сохранена выбранная в сцене обработка черепахи.' if row.get('keepBase')
+                          else 'По контрольным пробам оставлена основа.')
         return outline, None, result
     label = f'{index+1}    ' + '  |  '.join(order)
     rows = [(f'{label}     frame {number}',[proof(folder,k,index,j) for k in order])
@@ -204,7 +208,8 @@ def choose(folder, versions='ABCE', *, label='Resolve'):
     records = []
     n = len(job['clips'])
     text = PROMPT.read_text()
-    with local_server(root) as direct:
+    manual = all(clip.get('keepBase') for clip in job['clips'])
+    with (nullcontext(False) if manual else local_server(root)) as direct:
         for start in range(0,n,3):
             report(f'{label} · сравнение планов {start+1}–{min(n,start+3)} из {n}')
             sheets, rows = [], []

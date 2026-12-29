@@ -155,6 +155,8 @@ def prepare(folder, inputs, shots, settings, trim, *, label="Resolve"):
         anchor = round((shot.moment.center-shot.start)*FPS)
         times = proof_frames(shot.frames, anchor)
         clip = dict(frames=shot.frames, mix=mix, cdl=cdl, samples=times)
+        if (shot.moment.grade.get("zones") or {}).get("turtleLook"):
+            clip["keepBase"] = True
         if camera:
             clip['zoom'] = camera['zoom']
         if mix and (rect := detail_focus(paths['raw'],times)):

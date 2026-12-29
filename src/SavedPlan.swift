@@ -75,6 +75,7 @@ extension ReelProposal.Cut {
       center >= start - 0.001, center <= start + span + 0.001,
       photo ? span <= 0.151 : abs(Double(frames) / 30 - span) < 0.001,
       ["single", "school", "reef", "water"].contains(focus),
+      turtleLook == nil || supportsTurtleLook,
       ["warm", "cool", "neutral"].contains(accent ?? "neutral"), title.count <= 100,
       detailMix?.valid != false, grade.detailMix?.valid != false,
       DetailRegion.valid(grade.accents), (grade.colonies?.count ?? 0) <= Colony.limit,

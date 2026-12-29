@@ -213,6 +213,20 @@ import Foundation
     let old = try SavedPlan.read(url)
     precondition(old.options.reefLook == nil && old.options.detailMix == nil)
     precondition(old.version == 1 && old.proposal.shots[0].actors == nil)
+    precondition(old.proposal.shots[0].turtleLook == nil && old.proposal.shots[0].showsTurtleLooks)
+    precondition(!cut.showsTurtleLooks)
+    var turtles = legacy
+    turtles.shots = [scene(grade), scene(grade), scene(grade)]
+    turtles.shots[0].turtleLook = .seabed
+    turtles.shots[1].turtleLook = .shell
+    let selected = try SavedPlan(files: files, options: options, proposal: turtles)
+    try JSONEncoder().encode(selected).write(to: url)
+    let loaded = try SavedPlan.read(url)
+    precondition(loaded.proposal.shots.map(\.turtleLook) == [.seabed, .shell, nil])
+    turtles.shots[0].actors = [primary, secondary]
+    let ambiguous = try SavedPlan(files: files, options: options, proposal: turtles)
+    try JSONEncoder().encode(ambiguous).write(to: url)
+    precondition((try? SavedPlan.read(url)) == nil)
     let data = try JSONEncoder().encode(doc)
     precondition(!String(decoding: data, as: UTF8.self).contains(folder.lastPathComponent))
     try data.write(to: url)

@@ -21,6 +21,8 @@ struct PreviewSelection: Identifiable {
   @Published var ready = false
   @Published var failed = false
   @Published var hasMask = false
+  @Published var hasShell = false
+  @Published var showTurtleMask = false
   private var tracking: Task<ZoneTrack?, Never>?
   private var layer: ZoneTrack?
   private var observer: Any?
@@ -39,7 +41,9 @@ struct PreviewSelection: Identifiable {
       subjectPower: 1, reefPower: 1, actors: cut.actors, habitat: cut.habitat,
       layers: cut.layers)
     let job = Task.detached(priority: .userInitiated) {
-      ZoneTrack(AVURLAsset(url: url), cut.start, cut.span, grade, zones)
+      ZoneTrack(
+        AVURLAsset(url: url), cut.start, cut.span, grade, zones,
+        previewTurtle: cut.showsTurtleLooks)
     }
     tracking = job
     let result = await job.value
@@ -47,6 +51,7 @@ struct PreviewSelection: Identifiable {
     tracking = nil
     layer = result
     hasMask = result?.samples.contains { $0.mask != nil } ?? false
+    hasShell = result?.samples.contains { $0.turtle != nil } ?? false
     let item = AVPlayerItem(url: url)
     item.forwardPlaybackEndTime = CMTime(seconds: from + duration, preferredTimescale: 60000)
     player.replaceCurrentItem(with: item)
@@ -77,15 +82,17 @@ struct PreviewSelection: Identifiable {
 
   func update(
     _ grade: Grade, stamp: String, subject: Double, reef: Double, tone: String,
-    actors: [Actor]? = nil
+    actors: [Actor]? = nil, turtleLook: TurtleLook? = nil
   ) {
     guard let item = player.currentItem else { return }
     let zones = subject > 0 || reef > 0 ? layer : nil
+    let mask = showTurtleMask
     item.videoComposition = Engine.shared.composition(
       item.asset,
       local: { image, time in
         let result = zones?.apply(
-          image, time, subject: subject, reef: reef, tone: tone, actors: actors)
+          image, time, subject: subject, reef: reef, tone: tone, actors: actors,
+          turtleLook: turtleLook, showTurtleMask: mask)
         return Engine.shared.hideStamp(result ?? image, stamp)
       }
     ) { (grade, 0) }
@@ -268,6 +275,18 @@ struct CutPreview: View {
         s.proposal?.shots[index].actors?[video.selectedActor].strength = value
       })
   }
+  private var turtleLook: Binding<TurtleLook?> {
+    Binding(
+      get: { current.turtleLook },
+      set: { value in
+        guard s.proposal?.shots.indices.contains(index) == true else { return }
+        s.proposal?.shots[index].turtleLook = value
+      })
+  }
+  private var canShowTurtleMask: Bool {
+    mode == 2 && s.reel.grade && s.reel.zones && current.turtleLook != nil
+      && video.hasShell && s.reel.subjectPower > 0 && (actors.first?.strength ?? 1) > 0
+  }
   private var tone: Binding<String> {
     Binding(
       get: {
@@ -280,11 +299,13 @@ struct CutPreview: View {
       })
   }
   private func refresh() {
+    if video.showTurtleMask && !canShowTurtleMask { video.showTurtleMask = false }
     let zones = mode == 2 && s.reel.zones && cut.grade.amount > 0
     video.update(
       mode == 0 ? Grade(amount: 0) : grade, stamp: s.stamp,
       subject: zones ? s.reel.subjectPower : 0,
-      reef: zones && grade.reefLook == nil ? s.reel.reefPower : 0, tone: tone.wrappedValue, actors: actors)
+      reef: zones && grade.reefLook == nil ? s.reel.reefPower : 0, tone: tone.wrappedValue,
+      actors: actors, turtleLook: zones && s.reel.grade ? current.turtleLook : nil)
   }
 
   var body: some View {
@@ -358,6 +379,28 @@ struct CutPreview: View {
             "Сила выделения действует на весь монтаж. Оттенок героя выбирается отдельно для этой сцены."
           )
       }
+      if cut.showsTurtleLooks {
+        HStack {
+          Label("Черепаха", systemImage: "tortoise")
+          Picker("Обработка черепахи", selection: turtleLook) {
+            Text("Выкл.").tag(TurtleLook?.none)
+            ForEach(TurtleLook.allCases, id: \.self) { look in
+              Text(look.title).tag(Optional(look))
+            }
+          }.pickerStyle(.segmented).labelsHidden().frame(width: 260)
+            .disabled(!s.reel.zones || !s.reel.grade || mode != 2
+              || (video.ready && !video.hasShell && current.turtleLook == nil))
+          Toggle(isOn: $video.showTurtleMask) {
+            Label("Маска", systemImage: "eye")
+          }.toggleStyle(.button)
+            .disabled(!canShowTurtleMask)
+            .help("Показать области обработки. Панцирь выделен медным, голова и ласты бирюзовым.")
+          Spacer()
+          Text(video.ready && !video.hasShell ? "Панцирь не найден" : "Только для этой сцены")
+            .font(.callout).foregroundStyle(.secondary)
+        }
+        .help("«У дна» для вида сверху, «Панцирь» для крупного плана сбоку. Цвет и резкость следуют за контуром черепахи.")
+      }
       HStack {
         if !actors.isEmpty {
           HStack(spacing: 12) {
@@ -370,7 +413,7 @@ struct CutPreview: View {
               ForEach(Actor.palettes, id: \.self) { value in
                 Text(Actor.title(value)).tag(value)
               }
-            }.frame(width: 178)
+            }.frame(width: 202)
             power("Сила", actorPower, aqua).frame(width: 172)
           }.disabled(!s.reel.zones || mode != 2)
             .help("Эти настройки влияют на выбранного героя только в этой сцене.")
@@ -405,6 +448,8 @@ struct CutPreview: View {
       }
       .onChange(of: mode) { _, _ in refresh() }
       .onChange(of: actors) { _, _ in refresh() }
+      .onChange(of: current.turtleLook) { _, _ in refresh() }
+      .onChange(of: video.showTurtleMask) { _, _ in refresh() }
       .onChange(of: tone.wrappedValue) { _, _ in refresh() }
       .onChange(of: s.reel) { _, _ in refresh() }
       .onDisappear { video.close() }

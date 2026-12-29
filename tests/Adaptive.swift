@@ -1,9 +1,127 @@
 import CoreImage
 import Foundation
 
-// Проверка расчёта по исходному времени и компиляции обоих фильтров на Mac.
+// Проверка расчёта по исходному времени и компиляции фильтров на Mac.
 @main struct AdaptiveTests {
+  static func checkTurtle() {
+    let rect = CGRect(x: 0, y: 0, width: 160, height: 120)
+    let base = CIImage(color: CIColor(red: 0.50, green: 0.50, blue: 0.50)).cropped(to: rect)
+    let black = CIImage(color: .black).cropped(to: rect)
+    func matte(_ x: Int, _ y: Int) -> TurtleMatte {
+      let shell = CIImage(color: .white).cropped(to: CGRect(x: x, y: y, width: 56, height: 42))
+      let neck = CIImage(color: .white).cropped(
+        to: CGRect(x: x + 56, y: y + 17, width: 32, height: 8))
+      let silhouette = neck.composited(over: shell.composited(over: black))
+      return TurtleMatte(silhouette, area: 0.136, frame: base)!
+    }
+    func pixel(_ image: CIImage, _ x: Int, _ y: Int) -> [Int] {
+      var rgba = [UInt8](repeating: 0, count: 4)
+      Engine.shared.context.render(
+        image, toBitmap: &rgba, rowBytes: 4, bounds: CGRect(x: x, y: y, width: 1, height: 1),
+        format: .RGBA8, colorSpace: Engine.shared.space)
+      return rgba.map(Int.init)
+    }
+    let a = matte(14, 14)
+    let b = matte(58, 66)
+    precondition(abs(a.center.x * 160 - 42) < 3 && abs(a.center.y * 120 - 35) < 3)
+    precondition(TurtleMatte(black, area: 0.136, frame: base) == nil)
+    precondition(TurtleMatte(black, area: 0, frame: base) == nil)
+    for look in TurtleLook.allCases {
+      let output = look.apply(base, from: a, to: b, fraction: 0.5, power: 1)
+      let copper = pixel(output, 64, 61)
+      let skin = pixel(output, 107, 61)
+      let reef = pixel(output, 14, 100)
+      precondition(copper[0] - copper[2] > 45 && copper[0] - copper[1] > 40)
+      precondition(abs(skin[0] - skin[2]) < 16 && skin[1] > reef[1])
+      precondition(reef[2] > reef[0] && reef[1] < 115)
+      let overlay = look.apply(base, from: a, to: b, fraction: 0.5, power: 1, showMask: true)
+      let shellMask = pixel(overlay, 64, 61)
+      let skinMask = pixel(overlay, 107, 61)
+      precondition(shellMask[0] > shellMask[1] && shellMask[1] > shellMask[2])
+      precondition(skinMask[1] - skinMask[0] > 100 && skinMask[2] - skinMask[0] > 100)
+      precondition(pixel(overlay, 14, 100)[1] < 32)
+      precondition(
+        pixel(look.apply(base, from: a, to: b, fraction: 0.5, power: 1), 64, 61) == copper)
+      let vacated = pixel(output, 42, 35)
+      precondition(vacated[2] > vacated[0] && vacated[1] < 115, "Остался двойной контур")
+      precondition(look.apply(base, from: a, to: b, fraction: 0.5, power: 0) === base)
+      precondition(look.apply(base, from: nil, to: nil, fraction: 0.5, power: 1) === base)
+      precondition(look.apply(base, from: a, to: nil, fraction: 1, power: 1) === base)
+      let fading = look.apply(base, from: a, to: nil, fraction: 0.5, power: 1)
+      let faded = pixel(fading, 42, 35)
+      precondition(abs(2 * (faded[0] - faded[2]) - (copper[0] - copper[2])) <= 3)
+
+      // A shell boundary in a flat field cannot be brighter than both sides.
+      let water = pixel(
+        look.apply(
+          base, matte: .init(image: black, weight: 1),
+          power: 1, showMask: false), 64, 61)
+      for i in 1...9 {
+        let a = CGFloat(i) / 10
+        let edge = CIImage(color: CIColor(red: a, green: a, blue: a)).cropped(to: rect)
+        let cover = TurtleMatte.Coverage(image: edge, weight: 1)
+        let color = pixel(look.apply(base, matte: cover, power: 1, showMask: false), 64, 61)
+        for k in 0..<3 {
+          precondition(
+            color[k] >= min(copper[k], water[k]) - 2 && color[k] <= max(copper[k], water[k]) + 2,
+            "Светлый ореол между панцирем и рифом")
+        }
+      }
+    }
+
+    // Identical endpoints, with camera motion halfway through. A translation
+    // of the two centres alone would leave the edge at the old coordinates.
+    let engine = Engine.shared
+    var bytes = [UInt8](repeating: 255, count: 160 * 120 * 4)
+    var noise: UInt32 = 13579
+    for i in 0..<(160 * 120) {
+      noise = noise &* 1_664_525 &+ 1_013_904_223
+      let grey = UInt8(noise >> 24)
+      for c in 0..<3 { bytes[4 * i + c] = grey }
+    }
+    let texture = CIImage(
+      bitmapData: Data(bytes), bytesPerRow: 640, size: rect.size, format: .RGBA8, colorSpace: nil)
+    func guide(_ x: Int, _ y: Int) -> CGImage {
+      let shifted = texture.clampedToExtent().applyingGaussianBlur(sigma: 0.8).transformed(
+        by: CGAffineTransform(translationX: CGFloat(x), y: CGFloat(y)))
+      return engine.context.createCGImage(shifted, from: rect)!
+    }
+    func sample(_ time: Double, _ mask: TurtleMatte?) -> ZoneTrack.Sample {
+      ZoneTrack.Sample(
+        at: time, rect: nil, reef: nil, mask: nil, contour: nil, certainty: 1,
+        reefCertainty: 0, turtle: mask)
+    }
+    let key = matte(30, 33)
+    let frame = guide(0, 0)
+    let shifted = guide(9, 7)
+    var samples = [sample(0, key), sample(0, key), sample(0.2, key), sample(1.2, b)]
+    TurtleMatte.stabilize(&samples, frames: [0: frame, 0.2: frame, 1.2: frame]) { t in
+      precondition(t > 0 && t < 0.2, "Нельзя переносить маску через длинный пропуск")
+      return abs(t - 0.1) < 0.0001 ? (t, shifted) : nil
+    }
+    func coverage(_ index: Int, _ f: Double) -> CIImage {
+      TurtleMatte.interpolate(samples[index].turtle, samples[2].turtle, f, in: rect)!.image
+    }
+    for i in [0, 1] {
+      let middle = coverage(i, 0.5)
+      precondition(pixel(middle, 34, 48)[0] < 70 && pixel(middle, 90, 69)[0] > 180)
+      precondition(pixel(middle, 54, 35)[0] < 70 && pixel(middle, 58, 79)[0] > 180)
+      precondition(pixel(coverage(i, 0), 34, 48)[0] > 180)
+      precondition(pixel(coverage(i, 0.5), 34, 48) == pixel(middle, 34, 48))
+    }
+    // A missed thin limb should not flash dark for a single observation.
+    let core = CIImage(color: .white).cropped(to: CGRect(x: 30, y: 33, width: 56, height: 42))
+    let miss = TurtleMatte(core.composited(over: black), area: 0.123, frame: base)!
+    var lost = [sample(0, key), sample(0.2, miss), sample(0.4, key)]
+    TurtleMatte.stabilize(&lost, frames: [0: frame, 0.2: frame, 0.4: frame]) { _ in nil }
+    let kept = TurtleMatte.interpolate(lost[1].turtle, nil, 0, in: rect)!
+    precondition(pixel(kept.image, 103, 54)[0] > 128)
+    let fading = TurtleMatte.interpolate(key, nil, 0.5, in: rect)!
+    precondition(abs(pixel(fading.subjectMask(or: black), 52, 54)[0] - 128) < 3)
+  }
+
   static func main() throws {
+    checkTurtle()
     func key(_ at: Double, _ scale: Double, _ delta: Double, cut: Bool = false) -> GradeKey {
       GradeKey(
         at: at, scale: scale, warmth: delta, water: -delta, contrast: 0.03,

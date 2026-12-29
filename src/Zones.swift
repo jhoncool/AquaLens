@@ -160,6 +160,7 @@ struct ZoneGuide: Decodable {
   var actors: [Actor]? = nil
   var habitat: String? = nil
   var layers: [ColorPart]? = nil
+  var turtleLook: TurtleLook? = nil
 
   func rect(_ v: [Double]) -> CGRect? {
     guard v.count == 4, v.allSatisfy({ (0...1).contains($0) }),
@@ -172,6 +173,8 @@ struct ZoneGuide: Decodable {
 // Координаты модели отсчитываются от верхнего левого угла. Для одиночного
 // объекта они служат подсказкой при выборе маски, а не границей фильтра.
 final class ZoneTrack: @unchecked Sendable {
+  static let bridgeLimit = 0.66
+
   struct Sample {
     let at: Double
     let rect: CGRect?
@@ -179,11 +182,13 @@ final class ZoneTrack: @unchecked Sendable {
     let mask: CIImage?
     let contour: CGRect?
     let certainty, reefCertainty: Double
+    var turtle: TurtleMatte?
   }
 
   private struct Outline {
     let mask: CIImage
     let bounds: CGRect
+    let area: Double
   }
 
   let guide: ZoneGuide
@@ -244,7 +249,10 @@ final class ZoneTrack: @unchecked Sendable {
     }
   }
 
-  init?(_ asset: AVAsset, _ start: Double, _ span: Double, _ grade: Grade, _ g: ZoneGuide) {
+  init?(
+    _ asset: AVAsset, _ start: Double, _ span: Double, _ grade: Grade, _ g: ZoneGuide,
+    previewTurtle: Bool = false
+  ) {
     let box = g.subjectPower > 0 || g.reefPower > 0 ? g.rect(g.box) : nil
     let reef = g.reefPower > 0 ? g.rect(g.reef) : nil
     guard Self.kernel != nil, box != nil || reef != nil, span > 0,
@@ -266,6 +274,10 @@ final class ZoneTrack: @unchecked Sendable {
     // Один декодер и один запрос сегментации на момент для всех участников.
     let extra = g.focus == "single" ? Array((g.actors ?? []).dropFirst().prefix(2)) : []
     let boxes = [box] + extra.map { g.rect($0.box) }
+    let separateShell =
+      g.focus == "single" && boxes.count == 1
+      && (previewTurtle || (g.turtleLook != nil && grade.amount > 0 && g.subjectPower > 0))
+    var turtleFrames = [Double: CGImage]()
     var values = Array(repeating: [Sample](), count: boxes.count)
     // Начинаем с размеченного кадра и независимо отслеживаем в обе стороны.
     for direction in [1.0, -1.0] {
@@ -319,17 +331,40 @@ final class ZoneTrack: @unchecked Sendable {
                 animal.certainty = min(1, animal.certainty + 0.5)
               }
             }
+            let turtle =
+              separateShell
+              ? outline.flatMap {
+                TurtleMatte($0.mask, area: $0.area, frame: CIImage(cgImage: rgb))
+              } : nil
+            if turtle != nil {
+              let half = ci.transformed(by: CGAffineTransform(scaleX: 0.5, y: 0.5))
+              turtleFrames[at] = engine.context.createCGImage(
+                half, from: half.extent.integral, format: .RGBA8, colorSpace: engine.space)
+            }
             values[j].append(
               Sample(
                 at: at, rect: animal?.rect, reef: bottom?.rect, mask: outline?.mask,
                 contour: outline?.bounds, certainty: animal?.certainty ?? 0,
-                reefCertainty: bottom?.certainty ?? 0))
+                reefCertainty: bottom?.certainty ?? 0, turtle: turtle))
           }
         }
       }
     }
     guard !values[0].isEmpty else { return nil }
-    tracks = values.map { $0.sorted { $0.at < $1.at } }
+    for j in values.indices { values[j].sort { $0.at < $1.at } }
+    if let first = turtleFrames.values.first {
+      gen.maximumSize = CGSize(width: first.width, height: first.height)
+      gen.requestedTimeToleranceBefore = .zero
+      gen.requestedTimeToleranceAfter = .zero
+      TurtleMatte.stabilize(&values[0], frames: turtleFrames) { seconds in
+        var actual = CMTime.zero
+        let t = CMTime(seconds: seconds, preferredTimescale: 60000)
+        guard let frame = try? gen.copyCGImage(at: t, actualTime: &actual) else { return nil }
+        return (actual.seconds, frame)
+      }
+      if Task.isCancelled { return nil }
+    }
+    tracks = values
   }
 
   private struct Foreground {
@@ -434,7 +469,7 @@ final class ZoneTrack: @unchecked Sendable {
     let ci = CIImage(cvPixelBuffer: mask, options: [.colorSpace: NSNull()])
     return Outline(
       mask: ci.clampedToExtent().applyingGaussianBlur(sigma: 1.65).cropped(to: ci.extent),
-      bounds: bestBounds)
+      bounds: bestBounds, area: Double(size[best]) / Double(w * h))
   }
 
   static let kernel = CIColorKernel(
@@ -524,7 +559,8 @@ final class ZoneTrack: @unchecked Sendable {
 
   func apply(
     _ image: CIImage, _ time: Double, subject: Double? = nil,
-    reef: Double? = nil, tone: String? = nil, actors: [Actor]? = nil
+    reef: Double? = nil, tone: String? = nil, actors: [Actor]? = nil,
+    turtleLook: TurtleLook? = nil, showTurtleMask: Bool = false
   ) -> CIImage {
     let cast = actors ?? guide.actors ?? []
     var result = image
@@ -534,7 +570,9 @@ final class ZoneTrack: @unchecked Sendable {
       let bottom = j == tracks.count - 1 ? (reef ?? guide.reefPower) : 0
       let accent = j == 0 ? (tone ?? actor?.accent ?? guide.accent) : actor?.accent
       if power > 0 || bottom > 0 {
-        result = layer(image, time, result, j, power, bottom, accent, actor)
+        result = layer(
+          image, time, result, j, power, bottom, accent, actor,
+          turtleLook ?? guide.turtleLook, showTurtleMask)
       }
     }
     return result
@@ -543,7 +581,7 @@ final class ZoneTrack: @unchecked Sendable {
   private func layer(
     _ image: CIImage, _ time: Double, _ under: CIImage,
     _ track: Int, _ subject: Double, _ reef: Double,
-    _ hue: String?, _ actor: Actor?
+    _ hue: String?, _ actor: Actor?, _ turtleLook: TurtleLook?, _ showTurtleMask: Bool
   ) -> CIImage {
     let samples = tracks[track]
     let rect = image.extent
@@ -560,18 +598,16 @@ final class ZoneTrack: @unchecked Sendable {
     let focus = lerp(a.rect, b.rect)
     // При коротком сбое между двумя уверенными масками продолжаем их движение.
     // Для длинного пропуска плавно ослабляем эффект, вместо замороженного силуэта.
-    var lhs = a
-    var rhs = b
-    if guide.focus == "single" && (a.mask == nil || b.mask == nil) {
-      if let prev = samples.last(where: { $0.at <= time && $0.mask != nil }),
-        let next = samples.first(where: { $0.at >= time && $0.mask != nil }),
-        next.at - prev.at < 0.66
-      {
-        lhs = prev
-        rhs = next
-      }
+    func neighbors(_ usable: (Sample) -> Bool) -> (Sample, Sample, Double) {
+      guard guide.focus == "single", !usable(a) || !usable(b),
+        let prev = samples.last(where: { $0.at <= time && usable($0) }),
+        let next = samples.first(where: { $0.at >= time && usable($0) }),
+        next.at - prev.at < Self.bridgeLimit
+      else { return (a, b, f) }
+      let distance = next.at - prev.at
+      return (prev, next, distance > 0 ? (time - prev.at) / distance : 0)
     }
-    let fraction = rhs.at > lhs.at ? min(1, max(0, (time - lhs.at) / (rhs.at - lhs.at))) : 0
+    let (lhs, rhs, fraction) = neighbors { $0.mask != nil }
     func fit(_ point: Sample, _ other: Sample, _ distance: Double) -> CIImage {
       guard let m = point.mask else { return Self.black.clampedToExtent().cropped(to: rect) }
       let origin = point.contour ?? point.rect
@@ -612,17 +648,29 @@ final class ZoneTrack: @unchecked Sendable {
       reef > 0 && guide.habitat == "reef"
       && parts.contains { $0.owner == 0 && $0.part == "coral" }
     let balance = hasCoral ? ReefBalance.map(image) ?? blank : blank
+    var matte: TurtleMatte.Coverage?
+    if turtleLook != nil, subject > 0 {
+      let (first, last, progress) = neighbors { $0.turtle != nil }
+      matte = TurtleMatte.interpolate(first.turtle, last.turtle, progress, in: rect)
+    }
+    func subjectMask(_ point: Sample, _ other: Sample, _ distance: Double) -> CIImage {
+      guard let matte else { return fit(point, other, distance) }
+      return matte.subjectMask(or: fit(point, other, distance))
+    }
     let args: [Any] = [
       image, cl.applyingGaussianBlur(sigma: max(0.65, scale * 0.88)).cropped(to: rect),
       cl.applyingGaussianBlur(sigma: max(1.25, scale * 2.6)).cropped(to: rect),
-      fit(lhs, rhs, fraction),
-      fit(rhs, lhs, 1 - fraction),
+      subjectMask(lhs, rhs, fraction),
+      subjectMask(rhs, lhs, 1 - fraction),
       vector(focus), vector(terrain), CIVector(x: rect.width, y: rect.height),
       fraction, valid, guide.focus == "single" ? 1.0 : 0.0,
       subject * confidence, reef * certainty, accent, small ? 1.0 : 0.0,
       actor?.tint ?? CIVector(x: 0, y: 0, z: 0, w: 1), under, blueCast * neutral,
       animal, habitat, guide.habitat == "wreck" ? 1.0 : 0.0, balance,
     ]
-    return Self.kernel?.apply(extent: rect, arguments: args) ?? under
+    let base = Self.kernel?.apply(extent: rect, arguments: args) ?? under
+    guard let turtleLook, let matte else { return base }
+    return turtleLook.apply(
+      base, matte: matte, power: subject * confidence, showMask: showTurtleMask)
   }
 }
