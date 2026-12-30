@@ -116,6 +116,8 @@ struct Home: View {
             .help("Проверить связь с редактором без анализа видео и экспорта фильма.")
           Toggle("Выделять героев через SAM", isOn: $s.useSAM)
             .help("Локальное выделение и сопровождение героя для обоих режимов. Увеличивает время обработки.")
+          Toggle("Сравнивать цвет с учётом глубины", isOn: $s.useDepth)
+            .help("Мягкая поправка на ближнем рифе в обоих режимах. Нужна локальная модель Video Depth Anything. Увеличивает время обработки.")
           Button("Выбрать маски sam-ui…", action: s.chooseMasks)
           if s.maskLibrary != nil {
             Button("Отключить ручные маски") { s.maskLibrary = nil }
@@ -340,6 +342,8 @@ struct Home: View {
         return
       }
       if args.contains("--h264") { studio.hevc = false }
+      if args.contains("--depth") { studio.useDepth = true }
+      if args.contains("--no-depth") { studio.useDepth = false }
       if let value = args.first(where: { $0.hasPrefix("--seconds=") }) {
         studio.limitAgent = true
         studio.lengthText = String(value.dropFirst("--seconds=".count))

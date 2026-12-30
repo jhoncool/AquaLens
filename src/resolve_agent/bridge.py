@@ -86,9 +86,11 @@ def serve():
 
 
 async def client(requests):
+    allowed = sys.argv[2] if len(sys.argv)==3 and sys.argv[1]=='--console' else ''
     params = StdioServerParameters(command=sys.executable,
         args=['-B','-I', str(Path(__file__).resolve()), '--serve'], cwd=str(Path.cwd()),
         env={'RESOLVE_PILOT_HOME': str(Path(sys.prefix)/'pilot'),
+             'AQUALENS_CONSOLE_PID':allowed,
              'RESOLVE_PILOT_CONSOLE_WINDOW': 'keep'})
     async with stdio_client(params) as (reader, writer):
         async with ClientSession(reader, writer) as session:

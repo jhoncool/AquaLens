@@ -86,13 +86,13 @@ def detector(needed):
                 server.wait()
 
 
-def run_worker(tmp, request):
+def isolated_worker(tmp, command, timeout, payload=None):
     with (tmp/'worker.log').open('w') as log:
-        proc = sp.Popen([SEG/'.venv/bin/python','-I','-B',COMMAND,SEG],cwd=tmp,
+        proc = sp.Popen(command,cwd=tmp,
                         stdin=sp.PIPE,stdout=log,stderr=log,start_new_session=True,
                         env=dict(os.environ,HF_HUB_OFFLINE='1',NO_PROXY='127.0.0.1,localhost'))
         try:
-            proc.communicate(json.dumps(request,allow_nan=False).encode(),timeout=240+request['frames']*6)
+            proc.communicate(payload,timeout=timeout)
             if proc.returncode:
                 raise ValueError('Нет надёжной маски')
         finally:
@@ -103,6 +103,11 @@ def run_worker(tmp, request):
                 except sp.TimeoutExpired:
                     os.killpg(proc.pid,signal.SIGKILL)
                     proc.wait()
+
+
+def run_worker(tmp, request):
+    isolated_worker(tmp,[SEG/'.venv/bin/python','-I','-B',COMMAND,SEG],
+                    240+request['frames']*6,json.dumps(request,allow_nan=False).encode())
     return json.loads((tmp/'track.json').read_text())
 
 

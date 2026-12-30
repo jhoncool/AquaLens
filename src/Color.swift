@@ -701,6 +701,58 @@ final class Engine: @unchecked Sendable {
       .transformed(by: fit).cropped(to: rect)
   }
 
+  // A fish crossing a tracked reef can have enough fine texture at a gill
+  // or a stripe intersection to look like coral. Test the much larger
+  // silhouette independently, in the untreated source, including between
+  // detections. The coarse field stays at the same scale in preview and 4K.
+  private static let silhouette = CIColorKernel(source: """
+    kernel vec4 silhouette(__sample left, __sample right, __sample top, __sample bottom,
+                            __sample wide, __sample area) {
+      vec2 d = clamp(vec2(right.g-left.g,top.g-bottom.g),-0.5,0.5);
+      // At the rounded end of a muzzle there is no dominant direction.
+      // Accumulate the energy of broad patches of light in the fourth channel.
+      float contrast = wide.g-area.g;
+      return vec4(d.x*d.x,d.y*d.y,0.5+d.x*d.y*0.5,1.0-min(0.25,8.0*contrast*contrast));
+    }
+    """)
+  private static let protectSilhouette = CIColorKernel(source: """
+    kernel vec4 protect(__sample coral, __sample shape) {
+      float trace = shape.r+shape.g;
+      float axis = length(vec2(shape.r-shape.g,2.0*shape.b-1.0));
+      // Require both contrast and alignment. An isolated weak gradient in
+      // shadow has high directional coherence but is not a silhouette.
+      float guard = smoothstep(0.002,0.006,axis)
+                  * smoothstep(0.32,0.58,axis/max(0.0001,trace));
+      float broadLight = smoothstep(0.0020,0.0045,(1.0-shape.a)/8.0);
+      return vec4(coral.r*(1.0-max(guard,broadLight)),0.0,0.0,1.0);
+    }
+    """)
+
+  private func automaticCoral(_ grade: Grade, _ wide: CIImage, _ area: CIImage) -> CIImage {
+    let rect = wide.extent
+    let blank = CIImage(color: .black).cropped(to: rect)
+    guard let patches = grade.corals, !patches.isEmpty else { return blank }
+    let fish = (grade.accents ?? []).filter { $0.kind == .fish }.map { p in
+      (CGRect(x: p.x-0.7*p.w, y: p.y-0.7*p.h, width: 1.4*p.w, height: 1.4*p.h), p.strength)
+    }
+    let coral = coralMask(patches, rect, excluding: fish)
+    let scale = min(1, 960 / max(rect.width, rect.height))
+    let down = CGAffineTransform(scaleX: scale, y: scale)
+    let grid = rect.applying(down)
+    let radius = max(grid.width, grid.height) / 160
+    let low = wide.transformed(by: down).clampedToExtent()
+    func shift(_ x: CGFloat, _ y: CGFloat) -> CIImage {
+      low.transformed(by: CGAffineTransform(translationX: x, y: y))
+    }
+    guard let tensor = Self.silhouette?.apply(extent: grid, arguments: [
+      shift(radius, 0), shift(-radius, 0), shift(0, radius), shift(0, -radius),
+      low, area.transformed(by: down),
+    ]) else { return blank }
+    let shape = tensor.clampedToExtent().applyingGaussianBlur(sigma: radius * 1.6)
+      .transformed(by: down.inverted()).cropped(to: rect)
+    return Self.protectSilhouette?.apply(extent: rect, arguments: [coral, shape]) ?? blank
+  }
+
   // Structure tensor of the green channel. A silhouette or a stripe has
   // one dominant direction. Branches have gradients in many directions.
   private static let reefSupport = CIColorKernel(source: """
@@ -1306,7 +1358,7 @@ final class Engine: @unchecked Sendable {
       extent: rect, arguments: [region, avg, west, east, north, south, 0.0])
     else { return finish(base) }
     let field = samples.clampedToExtent().applyingGaussianBlur(sigma: scale * 7).cropped(to: rect)
-    let coral = coralMask(look == .reefVivid ? g.corals : nil, rect)
+    let coral = look == .reefVivid ? automaticCoral(g, wide, area) : CIImage(color: .black).cropped(to: rect)
     let coverage: CIImage
     if look == .reefVivid, power > 0,
       let local = Self.coverage?.apply(extent: rect, arguments: [field])

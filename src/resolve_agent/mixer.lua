@@ -26,10 +26,9 @@ local function setChannels(mix,c)
     mix.AlphaExpression="i4"
 end
 
--- V1 carries the confirmed base. V2 restores the subject over V1 with an
--- independent, animated straight-alpha matte. Fusion works premultiplied.
+-- The hero is always above the optional depth plate. Fusion works premultiplied.
 local function separated(c)
-    return c[2]=="F" or c[2]=="G" or c[2]=="H"
+    return c[2]=="F" or c[2]=="Z" or c[2]=="G" or c[2]=="H"
 end
 local function corrections(item,c,hero)
     local comp=assert(item:AddFusionComp(),"layer comp")
@@ -53,7 +52,11 @@ local function corrections(item,c,hero)
         tool.AlphaExpression="a1"
         input=tool.Output
     end
-    if hero then
+    if hero=="depth" then
+        -- Only warmed near surfaces have alpha. Offset the red reduction
+        -- in G and B to keep luminance stable even as an object approaches.
+        node("RelativeDepth","1","-0.12*g1","0.030*g1","0.055*g1")
+    elseif hero then
         local function pigment(ch) return "0.24*("..ch.."-i1*a1)+0.055*(i1-0.40)*a1" end
         node("Hero",string.format("%.5f",c[15]),pigment("r1"),pigment("g1"),pigment("b1"))
     else

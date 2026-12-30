@@ -7,7 +7,7 @@ Possible colour clues, only when the silhouette, markings and available light su
 * Sergeants have dark vertical bars, a silver belly and sometimes a yellow upper back. Dark tail stripes can indicate a silver species. Avoid green or yellow halos.
 * An anemonefish can have an orange face, yellow fins, a dark belly and a narrow white bar. Keep the underlying anemone distinct.
 * Turtles can be brown, grey or olive with pale scale boundaries. Reject a mustard cast on the head and flippers.
-* Branching corals can be cream, brown or tinted with pale tips. Retain differences between colonies. A yellow coral treatment should not spread to passing fish.
+* Branching corals can be cream, brown or tinted with pale tips. Retain differences between colonies. Watch the snout and gill covers as a fish passes a coral. Reject red, orange or yellow spill that stays with the reef. Preserve natural markings moving with the fish.
 
 Reply as one JSON object {"shots":[{"id":1,"order":["C","A","B"],"note":"..."}, ...]}.
 Use exactly the given numeric shot IDs, each once. Order must be a permutation of the supplied letters. In one short Russian sentence, mention one visible detail that the winner preserves. You can say that differences are minor. Do not speculate about the other versions or mention tools, species, locations, depths or colour measurements.

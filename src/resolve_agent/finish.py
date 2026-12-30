@@ -1,5 +1,6 @@
 """Run the local MCP workflow or finish the same plan natively when Resolve is unavailable."""
 from contextlib import contextmanager
+from contextvars import ContextVar
 import fcntl
 import json
 import os
@@ -14,6 +15,7 @@ from . import media, offline, review, report as color_report
 
 RUNTIME = root/'resolve-mcp-0.7'
 CLIENT = Path(__file__).resolve().with_name('bridge.py')
+_console = ContextVar('resolve_console',default=None)
 
 
 def reason(error):
@@ -37,11 +39,19 @@ def workspace():
             fcntl.flock(f, fcntl.LOCK_EX | fcntl.LOCK_NB)
         except BlockingIOError as error:
             raise BlockingIOError('AquaLens is already using Resolve') from error
-        yield
+        # None means outside the lock. A newly locked job has no grant yet.
+        token = _console.set(())
+        try:
+            yield
+        finally:
+            _console.reset(token)
 
 
 def call(folder, commands, timeout):
     command = [RUNTIME/'bin/python','-B','-I',CLIENT]
+    grant = _console.get()
+    if grant and grant[0]==folder.resolve():
+        command += ['--console',str(grant[1])]
     # The MCP server is short-lived. Its working directory, not a path supplied
     # by the colourist, determines which job it is allowed to operate on.
     proc = subprocess.run(command,cwd=folder,text=True,input=json.dumps(commands),
@@ -64,7 +74,13 @@ def action(tool, version, **kwargs):
 
 
 def connect(folder, launch):
+    owned = _console.get() is not None
+    if owned:
+        _console.set(())
     session, = call(folder,[dict(tool='connect',args=dict(launch=launch))],145)
+    pid = session.get('pid')
+    if owned and launch is True and type(pid) is int and pid>0:
+        _console.set((folder.resolve(),pid))
     return session
 
 

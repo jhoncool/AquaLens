@@ -10,6 +10,18 @@ struct MontageOutput {
   let manualName: String?
   let mode: String
 
+  // Called only after a successful export. Keep the checked file if the
+  // destination changed or Finder could not move it into place.
+  func keepVerifiedMovie() -> URL? {
+    let fm = FileManager.default
+    guard fm.fileExists(atPath: movie.path) else { return nil }
+    let copy = directory.appendingPathComponent("AquaLens-Verified.mp4")
+    do {
+      try fm.moveItem(at: movie, to: copy)
+      return copy
+    } catch { return movie }
+  }
+
   init(destination: URL, automatic: Bool, launchResolve: Bool) throws {
     mode = launchResolve ? "auto" : "auto-quiet"
     let parent = destination.deletingLastPathComponent()
@@ -48,6 +60,11 @@ private struct MontageResult: Decodable {
   let proofEngine: String?
   let maskLibraryError: Bool?
   let needsReview: Int?
+  let codec: String?
+  let codecFallback: Bool?
+  let depthRequested: Bool?
+  let depthUsed: Int?
+  let depthAvailable: Int?
 
   var status: String {
     if engine == "Resolve" {
@@ -57,6 +74,11 @@ private struct MontageResult: Decodable {
         return "Экспорт в DaVinci Resolve · Сцен с цветом AquaLens — \(base), с обработкой Resolve — \(choices.count - base)"
       }
       var note = "Пробы и рендер в DaVinci Resolve · MP4 в AquaLens · Основа \(base), с коррекцией Resolve \(choices.count - base)"
+      if depthRequested == true {
+        if let used = depthUsed, used > 0 { note += " · Глубина в сценах \(used) из \(choices.count)" }
+        else { note += depthAvailable == 0 ? " · Нет подходящей пробы с глубиной" : " · Выбран цвет без глубины" }
+      }
+      if codecFallback == true { note += " · Резервный кодек " + (codec == "hevc" ? "HEVC" : "H.264") }
       if let needsReview, needsReview > 0 { note += " · Проверить сцен \(needsReview)" }
       if resolveClosed == false { note += " · Resolve остался открыт" }
       if maskLibraryError == true { note += " · Маски для sam-ui не сохранены" }
@@ -682,7 +704,11 @@ extension Studio {
     job.terminationHandler = { [weak self] proc in
       pipe.fileHandleForReading.readabilityHandler = nil
       DispatchQueue.main.async {
-        defer { try? FileManager.default.removeItem(at: tmp) }
+        defer {
+          if proc.terminationStatus == 0, let output, !localPreview, let url = output.keepVerifiedMovie() {
+            self?.presentError("Готовый фильм сохранён в папке проекта. " + url.path)
+          } else { try? FileManager.default.removeItem(at: tmp) }
+        }
         guard let self, self.finishAgent() else { return }
         guard proc.terminationStatus == 0 else {
           if let output, let destination, self.pausedFinish(in: output.directory, retry: { [weak self] draft in
@@ -729,6 +755,10 @@ extension Studio {
         } else if let destination, let output {
           if localPreview {
             self.showLocalPreview(output.directory)
+            return
+          }
+          guard targetVersion == SourceVersion(destination) else {
+            self.presentError("Файл назначения изменился во время экспорта.")
             return
           }
           do {

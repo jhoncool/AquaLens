@@ -52,10 +52,27 @@ private struct CameraOptions: Decodable {
       guard app.isTerminated else { exit(1) }
       return
     }
-    if args.count == 3 && args[1] == "--track-times" {
+    if args.count == 3 && (args[1] == "--track-times" || args[1] == "--audio-edits") {
       let asset = AVURLAsset(url: URL(fileURLWithPath: args[2]), options: [
         AVURLAssetPreferPreciseDurationAndTimingKey: true
       ])
+      if args[1] == "--audio-edits" {
+        // QuickTime can skip an AAC encoder's priming samples implicitly. MP4
+        // needs an explicit edit. Only copy the offset of an unscaled segment.
+        let offsets: [Double?] = asset.tracks(withMediaType: .audio).map { track in
+          let segments = track.segments.filter { !$0.isEmpty }
+          guard segments.count == 1, let mapping = segments.first?.timeMapping,
+            mapping.source.duration == mapping.target.duration,
+            mapping.target.start == .zero,
+            let format = track.formatDescriptions.first,
+            CMFormatDescriptionGetMediaSubType(format as! CMAudioFormatDescription) == kAudioFormatMPEG4AAC
+          else { return nil }
+          let seconds = mapping.source.start.seconds
+          return seconds.isFinite && seconds >= 0 ? seconds : nil
+        }
+        FileHandle.standardOutput.write(try JSONEncoder().encode(offsets))
+        return
+      }
       guard let video = asset.tracks(withMediaType: .video).first else { exit(2) }
       // The last packet duration can refer to decoding order in VFR files with B-frames.
       let tracks = [video] + asset.tracks(withMediaType: .audio)

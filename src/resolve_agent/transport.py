@@ -1,4 +1,5 @@
 """Local Resolve Free 21.2 adapter. Runs only inside our pinned MCP subprocess."""
+from functools import partial
 from pathlib import Path
 import json
 import os
@@ -113,7 +114,7 @@ def new_workspace():
     return name
 
 
-def ready(refocus=False):
+def ready(refocus=False, *, transient=False):
     pid = console._resolve_pid()
     project = state()
     if not ax.available() or not pid or not project:
@@ -122,13 +123,17 @@ def ready(refocus=False):
         return False
     found = console._quiet._console()
     if not found:
-        return False
+        return None if transient else False
     win, field, _ = found
     # AXMainWindow can be nil when the console owns Resolve's focus. Refuse
     # any different visible project. Lua separately asserts the UUID and name.
     for w in windows():
-        if w.get('AXModal') or (w.get('AXSubrole') == 'AXStandardWindow'
-                                and w.get('AXTitle') not in (None, '', project['name'])):
+        if w.get('AXModal'):
+            # Resolve briefly displays a progress panel after a frame export.
+            # Do not interact with the panel or the console while it is up.
+            return None if transient else False
+        if (w.get('AXSubrole') == 'AXStandardWindow'
+                and w.get('AXTitle') not in (None, '', project['name'])):
             return False
     if win.get('AXMinimized') or field.get('AXValue'):
         return False
@@ -138,7 +143,34 @@ def ready(refocus=False):
         win.perform('AXRaise')
         field.set('AXFocused', True)
         time.sleep(.12)
-    return bool(field.get('AXFocused'))
+    return True if field.get('AXFocused') else (None if transient else False)
+
+
+def settled(pid):
+    # Resolve can briefly remove the AX console while changing timelines.
+    # Wait for the same background process. Never retry a submitted command.
+    for attempt in range(20):
+        if not pid or pid!=console._resolve_pid() or screen_locked():
+            return False
+        try:
+            found = ready(True,transient=True)
+            if found is not None:
+                return found
+            if attempt==5 and os.environ.get('AQUALENS_CONSOLE_PID')==str(pid):
+                # Switching timelines can also hide the console completely.
+                # Only the initiating session may reopen it, once, before input.
+                project = state()
+                visible = windows()
+                if (project.get('id') and not console.is_resolve(console._frontmost())
+                        and not console._quiet._console() and pid==console._resolve_pid()
+                        and any(w.get('AXTitle')==project['name'] for w in visible)
+                        and not any(w.get('AXModal') or (w.get('AXSubrole')=='AXStandardWindow'
+                                    and w.get('AXTitle') not in (None,'',project['name'])) for w in visible)):
+                    console._quiet.open_window()
+        except ax.AXError:
+            pass
+        time.sleep(.15)
+    return False
 
 
 def screen_locked():
@@ -195,28 +227,75 @@ def deny(*args, **kwargs):
     raise console.ConsoleError('No foreground fallback in AquaLens')
 
 
-def press(text, own_key=False):
+def wait_timeline(pid):
+    # Resolve acknowledges CreateTimelineFromClips before Qt selects the
+    # timeline pane (observed 0.2–0.5 s later). Leave the console empty until
+    # this handoff. Some workspaces never switch, so the wait is bounded.
+    for _ in range(16):
+        time.sleep(.06)
+        if console._resolve_pid()!=pid:
+            raise RuntimeError('Resolve process changed during execution')
+        try:
+            handle = console._quiet._console()
+            if not handle or not handle[1].get('AXFocused'):
+                return
+        except ax.AXError:
+            continue
+
+
+def press(text, own_key=False, *, pid):
     # The standard plug-in may raise a window or resend a dropped Return.
     # We send once, only to the already focused empty Lua field of our project.
-    if own_key or not ready():
+    if own_key:
         deny()
-    win, entry, _ = console._quiet._console()
-    if win.get('AXMinimized') or not entry.get('AXFocused') or entry.get('AXValue'):
-        deny()
-    try:
-        entry.set('AXValue', text)
-        if (entry.get('AXValue') != text or not entry.get('AXFocused')
-                or not keys.press_return(console._quiet.pid)):
-            deny()
-    except Exception:
-        if entry.get('AXValue') == text:
-            entry.set('AXValue', '')
-        raise
-    return True
+    # Acquiring the Pilot lock can outlast a timeline transition. The earlier
+    # check in execute() cannot establish which input is focused at this point.
+    for attempt in range(2):
+        if not settled(pid):
+            break
+        handle = console._quiet._console()
+        if not handle or console._quiet.pid!=pid:
+            break
+        win, entry, _ = handle
+        if entry.get('AXValue'):
+            raise RuntimeError('Resolve console input occupied')
+        if win.get('AXMinimized') or not entry.get('AXFocused') or console.is_resolve(console._frontmost()):
+            break
+        try:
+            entry.set('AXValue', text)
+            if (pid!=console._resolve_pid() or console.is_resolve(console._frontmost())
+                    or entry.get('AXValue')!=text):
+                deny()
+            if not entry.get('AXFocused') and not attempt:
+                # No Return has been sent. Retract only our exact, unsubmitted
+                # line, then re-check the project and empty field from scratch.
+                if entry.get('AXValue')!=text:
+                    deny()
+                entry.set('AXValue','')
+                continue
+            if not entry.get('AXFocused') or not keys.press_return(pid):
+                deny()
+            return True
+        except Exception:
+            if entry.get('AXValue') == text:
+                entry.set('AXValue', '')
+            raise
+    raise RuntimeError('Resolve console not available')
 
 
-def execute(body, timeout=120):
-    if screen_locked() or not ready(True):
+def background_reply(rid, *, pid):
+    # The request is already in flight. Pilot calls this hook if the AX
+    # window disappears during frame export. Only read the matching reply.
+    if settled(pid):
+        reply = console._quiet.read(rid)
+        if reply is not None and reply is not console._NOT_HERE and pid==console._resolve_pid():
+            return reply
+    raise RuntimeError('Resolve reply unavailable')
+
+
+def execute(body, timeout=120, *, timeline_change=False):
+    pid = console._resolve_pid()
+    if not settled(pid):
         raise RuntimeError('Resolve console not available')
     target = state()
     code = ('local pm=resolve:GetProjectManager();local p=assert(pm:GetCurrentProject());'
@@ -225,15 +304,21 @@ def execute(body, timeout=120):
         code += 'assert(p:GetUniqueId()=='+console.lua_string(target['id'])+');'
     # Only the stdio server imports this module. Fail closed instead of using
     # Pilot's alternate UI paths if the console, focus or reply goes away.
-    console._press = press
+    console._press = partial(press,pid=pid)
     console._probe = lambda: 'OK' if console._resolve_pid() else 'NOTRUNNING'
-    console._read = console._type = console._wipe = console._front.forward = deny
+    console._read = partial(background_reply,pid=pid)
+    console._type = console._wipe = console._front.forward = deny
     console._close_window = console._restore_window = deny
     result = console.exec_lua(code+body, timeout=timeout)
     if not result.ok or result.result_truncated:
         raise RuntimeError(str(result.error or 'Incomplete Resolve reply')[:320])
-    if not ready(True):
-        raise RuntimeError('Resolve changed the console focus after execution')
+    # A successful, authenticated reply already confirms the operation. Focus
+    # can change as the timeline refreshes. Recheck before the next command,
+    # including release, rather than declaring this one failed and replaying it.
+    if console._resolve_pid()!=pid:
+        raise RuntimeError('Resolve process changed during execution')
+    if timeline_change:
+        wait_timeline(pid)
     return result.result
 
 
@@ -249,4 +334,4 @@ def start_session(start):
         if data['count'] != 0:
             raise RuntimeError('Project is not empty')
         save(dict(name=data['name'], id=data['id']))
-    return dict(data, mode=mode)
+    return dict(data, mode=mode, pid=console._resolve_pid())

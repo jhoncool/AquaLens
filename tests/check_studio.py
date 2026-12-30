@@ -27,16 +27,21 @@ FF = media.FF
 GRADE = dict(amount=.8,warmth=.02,water=.1,contrast=.4,detail=.1,exposure=0.)
 
 
-def generate(path, rate='30', vfr=False):
+def generate(path, rate='30', vfr=False, *, camera_audio=False):
     chain = ('color=c=0x115b79:size=640x360:rate='+rate+
              ',drawbox=x=80:y=84:w=140:h=130:color=0x357244:t=fill,'
              'drawbox=x=455:y=284:w=120:h=57:color=0x913132:t=fill,'
              'drawbox=x=620:y=336:w=19:h=23:color=white:t=fill,'
              "drawbox=x=15:y=24:w=40:h=60:color=0xbb5221:t=fill:enable='between(t,0.34,0.55)'")
     select = "select='lt(t,0.5)+not(mod(n,2))'" if vfr else 'null'
-    sp.run(FF+['-f','lavfi','-i',chain,'-f','lavfi','-i','sine=frequency=233:sample_rate=48000',
+    # Without an edit list QuickTime skips 2112 AAC priming samples on
+    # these camera files. A straight remux can lose that implicit edit.
+    audio_rate = 32000 if camera_audio else 48000
+    camera = ['-bf','0','-use_editlist','0','-movie_timescale','92400',
+              '-video_track_timescale','92400'] if camera_audio else []
+    sp.run(FF+['-f','lavfi','-i',chain,'-f','lavfi','-i',f'sine=frequency=233:sample_rate={audio_rate}',
               '-t','1','-vf',select,'-fps_mode','vfr','-c:v','libx264','-crf','12',
-              '-c:a','aac',path],check=True)
+              '-c:a','aac',*camera,path],check=True)
 
 
 def frames(path):
@@ -192,10 +197,50 @@ if __name__=='__main__':
         run(source,d/'pinned-full',False,lock=True)
         run(source,d/'preview-edit',True,preview=True)
         run(source,d/'preview-full',False,preview=True)
+        for edited,encoder in [(True,media),(False,recording)]:
+            paused = d/('paused-edit' if edited else 'paused-whole')
+            with patch.object(encoder,'encode',side_effect=ValueError('Test mux failure')) as mux:
+                try:
+                    run(source,paused,edited,lock=True)
+                except ValueError as error:
+                    assert str(error)=='Test mux failure'
+                else:
+                    raise AssertionError('Unverified movie published')
+                assert mux.call_count==2
+            status = json.loads((paused/'paused.json').read_text())
+            assert status['bestPreview']=='render' and status['stage']=='verify',status
+            assert len(frames(paused/'AquaLens-Best-Preview.mp4'))==30
+            assert not (paused/'AquaLens.mp4').exists() and not (paused/'result.json').exists()
+            print('OK',paused.name,flush=True)
+            early = d/('early-edit' if edited else 'early-whole')
+            with patch.object(Transport,'__call__',side_effect=RuntimeError('First proof interrupted')):
+                try:
+                    run(source,early,edited,lock=True)
+                except RuntimeError as error:
+                    assert str(error)=='First proof interrupted'
+                else:
+                    raise AssertionError('Missing Resolve approval')
+            status = json.loads((early/'paused.json').read_text())
+            assert status['bestPreview']=='local' and status['stage']=='proof',status
+            assert 'локальная проба' in status['message']
+            assert len(frames(early/'AquaLens-Best-Preview.mp4'))==10
+            assert not (early/'AquaLens.mp4').exists() and not (early/'result.json').exists()
+            print('OK',early.name,flush=True)
         for name,rate in [('60fps','60'),('23.976fps','24000/1001'),('vfr','30')]:
             clip=d/(name+'.mp4')
             generate(clip,rate,vfr=name=='vfr')
             run(clip,d/name,False,lock=True,codec='hevc')
+        camera = d/'camera.mp4'
+        generate(camera,camera_audio=True)
+        checked = run(camera,d/'camera-aac',False,lock=True,codec='hevc')
+        meta = json.loads((checked.parent/'result.json').read_text())
+        def track_times(path):
+            return json.loads(sp.check_output([TRIM,'--track-times',path]))
+        original,remuxed = track_times(camera),track_times(checked)
+        assert len(original)==len(remuxed)==2
+        assert np.max(np.abs(np.array(original)-remuxed))<.002
+        assert meta['audioMode'] in ('copy','copy-aligned')
+        print('Camera 32 kHz AAC',meta['audioMode'],original,remuxed,flush=True)
         portrait=d/'portrait.mp4'
         sp.run(FF+['-display_rotation','90','-i',source,'-c','copy',portrait],check=True)
         run(portrait,d/'portrait',False,lock=True)

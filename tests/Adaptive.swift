@@ -486,6 +486,24 @@ import Foundation
     let textured = pattern(12, level: 106, red: 25)
     let accent = read(engine.filter(textured, selected), 409)
     precondition(accent[0] > accent[1] + 42, "Нет тёплого акцента на ветвях \(accent)")
+    // The tracked colony stays in the same place. A marked fish crosses it
+    // even if the fine-scale texture on its head matches the coral exactly.
+    var markedFish = selected
+    markedFish.accents = [DetailRegion(id: 0, kind: .fish, x: 409.0/960, y: 0.5,
+                                     w: 0.09, h: 0.8, strength: 1)]
+    let protectedHead = read(engine.filter(textured, markedFish), 409)
+    precondition(protectedHead == read(engine.filter(textured, vivid),409),
+                 "Автоматический цвет коралла попал на рыбу")
+    precondition(read(engine.filter(textured, markedFish), 311) == read(engine.filter(textured, selected), 311))
+    // Simulate a missed detection. A broad light silhouette with small
+    // crossing marks must not be tinted red at its rounded end.
+    let shadow = field(CIColor(red: 0, green: 0.12, blue: 0.16))
+    let raisedHead = textured.cropped(to: CGRect(x: 397, y: 10, width: 24, height: 44))
+      .composited(over: shadow)
+    for x in [404,409,415] {
+      let value = read(engine.filter(raisedHead, selected), x)
+      precondition(value[0] < value[1] + 22, "Коралловый акцент на светлом силуэте \(value)")
+    }
     precondition(read(engine.filter(textured, selected), 642) == read(engine.filter(textured, vivid), 642))
     let striped = pattern(12, stripes: true, level: 106, red: 25)
     precondition(read(engine.filter(striped, selected), 402) == read(engine.filter(striped, school), 402))

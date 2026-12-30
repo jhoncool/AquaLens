@@ -12,8 +12,11 @@ struct StudioAlert: ViewModifier {
   func body(content: Content) -> some View {
     content.alert("AquaLens", isPresented: Binding(
       get: { s.editingReel == inMontage && s.error != nil },
-      set: { if !$0 { s.error = nil; s.retryFinish = nil } }
+      set: { if !$0 { s.error = nil; s.retryFinish = nil; s.bestPreview = nil } }
     )) {
+      if let preview = s.bestPreview {
+        Button("Открыть сохранённую пробу") { NSWorkspace.shared.open(preview) }
+      }
       if let retry = s.retryFinish {
         Button("Повторить экспорт") { DispatchQueue.main.async { retry(false) } }
         Button("Локальная проба") { DispatchQueue.main.async { retry(true) } }
@@ -125,13 +128,14 @@ struct ResolveCheck: Decodable {
 
 // Runtime-only permissions and local paths must not travel in a shared cut plan.
 struct FinishingOptions: Encodable {
-  let sam, compare, closeResolve, preview: Bool
+  let sam, depth, compare, closeResolve, preview: Bool
   let library: String?
 }
 
 private struct PausedFinish: Decodable {
   let message: String
   let needsAccess: Bool
+  let bestPreview: String?
 }
 
 @MainActor final class Studio: ObservableObject {
@@ -160,11 +164,15 @@ private struct PausedFinish: Decodable {
   @Published var maskLibrary: URL?
   @Published var lastMasks: URL?
   @Published var retryFinish: ((Bool) -> Void)?
+  @Published var bestPreview: URL?
   @Published var useSAM = UserDefaults.standard.object(forKey: "UseSAM") as? Bool ?? true {
     didSet { UserDefaults.standard.set(useSAM, forKey: "UseSAM") }
   }
+  @Published var useDepth = UserDefaults.standard.bool(forKey: "UseDepth") {
+    didSet { if !AutoEdition.batch { UserDefaults.standard.set(useDepth, forKey: "UseDepth") } }
+  }
   func finishingOptions(compare: Bool = true, last: Bool = true, preview: Bool = false) -> FinishingOptions {
-    FinishingOptions(sam: useSAM, compare: compare, closeResolve: last && !preview, preview: preview,
+    FinishingOptions(sam: useSAM, depth: useDepth, compare: compare, closeResolve: last && !preview, preview: preview,
                      library: maskLibrary?.path)
   }
 
@@ -186,9 +194,13 @@ private struct PausedFinish: Decodable {
       let paused = try? JSONDecoder().decode(PausedFinish.self, from: data)
     else { return false }
     if paused.needsAccess { needsResolveAccess = true }
+    let url = directory.appendingPathComponent("AquaLens-Best-Preview.mp4")
+    let values = try? url.resourceValues(forKeys: [.isRegularFileKey, .isSymbolicLinkKey])
+    bestPreview = paused.bestPreview != nil && values?.isRegularFile == true && values?.isSymbolicLink == false
+      ? url : nil
     retryFinish = retry
-    finishStatus = "Экспорт приостановлен"
-    error = "Фильм не сохранён. " + paused.message + " Настройки сохранены. Можно повторить экспорт."
+    finishStatus = bestPreview == nil ? "Экспорт приостановлен" : "Экспорт приостановлен · Проба сохранена"
+    error = "Финальный MP4 не сохранён. " + paused.message + " Настройки сохранены. Можно повторить экспорт."
     return true
   }
 

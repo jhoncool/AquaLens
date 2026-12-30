@@ -76,14 +76,18 @@ for _,values in ipairs(sets) do
     for k,v in ipairs(values) do cut[12+k]=v end
     local bg=graph(cut,false)
     local fg=graph(cut,true)
-    for _,a in ipairs({0,.25,.5,.9,1}) do
+    local plate=graph(cut,"depth")
+    for _,d in ipairs({0,.17,.35}) do for _,a in ipairs({0,.25,.5,.9,1}) do
         for r=0,n do for g=0,n do for b=0,n do
             local R,G,B=bg(r/n,g/n,b/n,1)
+            local u,v,w,coverage=plate(d*r/n,d*g/n,d*b/n,d)
+            assert(coverage==d)
+            R,G,B=u+(1-d)*R,v+(1-d)*G,w+(1-d)*B
             local x,y,z,alpha=fg(a*r/n,a*g/n,a*b/n,a)
             assert(alpha==a)
             out:write(string.format("%.9f %.9f %.9f\\n",x+(1-a)*R,y+(1-a)*G,z+(1-a)*B))
         end end end
-    end
+    end end
 end
 out:close()
 """
@@ -116,10 +120,11 @@ def check(interpreter):
     np.testing.assert_allclose(actual,target,rtol=0.,atol=2e-6)
     print(f'Fusion equations · {len(actual)} RGBA pairs · '
           f'max error {np.max(np.abs(actual-target)):.3g}')
-    expected = np.vstack([apply(pixels,values[:5],values[5],np.full(len(pixels),alpha))
-                          for values in STRENGTHS for alpha in (0,.25,.5,.9,1)])
+    expected = np.vstack([apply(pixels,values[:5],values[5],np.full(len(pixels),alpha),
+                                np.full(len(pixels),depth))
+                          for values in STRENGTHS for depth in (0,.17,.35) for alpha in (0,.25,.5,.9,1)])
     np.testing.assert_allclose(separated,expected,rtol=0.,atol=2e-6)
-    print(f'Water, reef, hero, 5 alpha levels · {len(expected)} combinations · '
+    print(f'Water, reef, hero, 3 depth and 5 alpha levels · {len(expected)} combinations · '
           f'max error {np.max(np.abs(separated-expected)):.3g}')
 
 

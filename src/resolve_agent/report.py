@@ -6,7 +6,7 @@ from pathlib import Path
 import subprocess
 from urllib.parse import quote
 
-from PIL import Image
+from PIL import Image, ImageChops
 
 from reel import FPS
 from .media import FF
@@ -14,7 +14,7 @@ from .review import proof, detail_crop
 
 NAME = 'AquaLens-Color.html'
 TITLES = dict(raw='Исходный цвет', A='A · Основа', B='B · Микшер', C='C · Слой', E='E · Контраст',
-              F='F · Слои',G='G · Правка 1',H='H · Правка 2')
+              F='F · Слои',Z='Z · Глубина',G='G · Правка 1',H='H · Правка 2')
 PROFILES = dict(blue='Синяя вода',green='Зелёная вода',cyan='Бирюзовая вода',reef='Риф',
                 wreck='Затонувший объект',lowLight='Слабое освещение',lamp='Фонарь')
 ISSUES = dict(mask='Контур героя',waterBlue='Избыток синего',waterGreen='Зелень в воде',
@@ -28,6 +28,7 @@ STOPS = dict(ok='Проверка пройдена.',unrated='Не удалос�
              worseMask='Новый контур менее надёжен.',noSubject='Нет подтверждённого контура.',
              unchanged='Этот вариант уже проверен.',veto='Правка не прошла проверку.',
              noGain='Улучшение не подтверждено.',limit='Выполнены обе попытки.',
+             revisionFailed='Повторная проба не готова. Сохранена предыдущая проверенная версия.',
              unsafe='Вернули основу из-за нестабильности в движении.')
 REASONS = dict(exposure='Слишком сильно меняется яркость.', clipping='Теряются светлые или тёмные детали.',
                yellow='Появляется слишком много жёлтого.', water='Вода теряет свой цвет.',
@@ -35,6 +36,7 @@ REASONS = dict(exposure='Слишком сильно меняется яркос
                violet='Теряется фиолетовый оттенок на мелких деталях.',
                cast='Слишком много синего или окрашиваются светлые детали.',
                flat='Теряется контраст.', similar='Разница с основой слишком мала.',
+               depthSimilar='Глубина почти не меняет цвет по сравнению с теми же слоями без неё.',
                mask='Нестабильный контур.',flicker='Заметны скачки яркости.')
 
 # Do not expose exception text, user paths or output from a helper in the page.
@@ -47,6 +49,7 @@ LOCAL_REASONS = {
     'No ready background console': 'Готового фонового подключения к Resolve не было.',
     'No foreground fallback in AquaLens': 'Не удалось продолжить работу с Resolve в фоне.',
     'Resolve console not available': 'Связь с консолью Resolve прервалась.',
+    'Resolve reply unavailable': 'Не удалось прочитать ответ фоновой консоли Resolve.',
     'Resolve MCP is not installed': 'Подключение по MCP не установлено.',
     'No Resolve installation': 'DaVinci Resolve не установлен.',
     'No console': 'Не удалось открыть консоль Resolve.',
@@ -102,7 +105,7 @@ def summary(info, choices):
     elif info.get('mixer') == 'local':
         description = (explanation(info) + ' AquaLens сравнил варианты и собрал фильм на этом Mac.').strip()
     counts = ' &nbsp; · &nbsp; '.join(f'{TITLES[k]} × {choices.count(k)}'
-                                      for k in 'ABCEFGH' if k in choices)
+                                      for k in 'ABCEFZGH' if k in choices)
     return (f'<p>{description}</p>' if description else '') + f'<p class="brand">{counts}</p>'
 
 STYLE = """
@@ -190,11 +193,25 @@ def contours(folder,job,index):
             + ''.join(result) + '</div></details>')
 
 
+def depth_note(clip,chosen):
+    if chosen in clip.get('useDepth',[]):
+        return 'Применена поправка по относительной глубине'
+    return {'ready':'Выбран вариант без глубины', 'locked':'Цвет закреплён, глубина отключена',
+            'unavailable':'Нет локальной модели глубины', 'weak':'Недостаточно тёплых участков вблизи',
+            'unstable':'Нестабильная глубина, поправка пропущена',
+            'proofFailed':'Resolve не подтвердил пробу с глубиной, сравнили обычные слои',
+            'unprotected':'Нет надёжной маски героя, глубина пропущена',
+            'unsuitable':'Поправка по глубине не подходит для этой сцены'
+            }.get(clip.get('depthStatus'),'Не удалось проверить глубину, сохранены обычные пробы')
+
+
 def history(clip,row,chosen,index):
     parts = []
     profile = PROFILES.get(clip.get('profile',{}).get('name'))
     if profile:
         parts.append(profile)
+    if clip.get('depthStatus'):
+        parts.append(depth_note(clip,chosen))
     if clip.get('subject'):
         key = 'refined' if chosen in clip.get('useRefined',[]) else 'subject'
         subject = clip[key]
@@ -227,6 +244,20 @@ def history(clip,row,chosen,index):
     return '<p>'+'<br>'.join(parts)+'</p>' if parts else ''
 
 
+def depth_difference(regular, corrected):
+    """Absolute change in the strongest RGB channel, measured before resizing or JPEG."""
+    if regular.size!=corrected.size:
+        raise ValueError('Размеры проб глубины различаются')
+    red,green,blue = ImageChops.difference(regular,corrected).split()
+    peak = ImageChops.lighter(red,ImageChops.lighter(green,blue))
+    histogram = peak.histogram()
+    fraction = f'{100*sum(histogram[3:])/sum(histogram):.1f}'.replace('.',',')
+    caption = ('Разница между слоями F и Z усилена в 16 раз только на карте. '
+               'Чем светлее участок, тем сильнее изменился цвет. '
+               f'Хотя бы один канал изменился на 3 уровня из 255 или больше у {fraction} % пикселей кадра.')
+    return peak.point(lambda x:min(255,16*x)),caption
+
+
 def section(folder, job, info, verdict, i, offset):
     clip, row = job['clips'][i], verdict['shots'][i]
     chosen = verdict['choices'][i]
@@ -246,18 +277,24 @@ def section(folder, job, info, verdict, i, offset):
         offset = round(cut['start']*FPS)
     source = escape(info['sources'][cut['source']])
     panels = []
-    for k,name in TITLES.items():
-        if k!='raw' and not (folder/'proof'/f'{k}-{i}-{pos}.png').is_file():
+    titles = dict(TITLES)
+    if (clip.get('depth') and all(k in row.get('metrics',{}) and k in clip.get('passes',{})
+            and (folder/'proof'/f'{k}-{i}-{pos}.png').is_file() for k in ('F','Z'))):
+        titles['delta'] = 'Разница F и Z ×16'
+    for k,name in titles.items():
+        if k not in ('raw','delta') and not (folder/'proof'/f'{k}-{i}-{pos}.png').is_file():
             continue
-        if k in ('F','G','H') and k not in clip.get('passes',{}):
+        if k in ('F','Z','G','H') and k not in clip.get('passes',{}):
             continue
-        if job.get('studio') and k not in ('raw','A',chosen) and k not in row.get('metrics',{}) and k not in ('G','H'):
+        if job.get('studio') and k not in ('raw','A',chosen,'delta') and k not in row.get('metrics',{}) and k not in ('G','H'):
             continue
         if k in ('B','C') and not clip['mix']:
             continue
         if k == 'raw':
             image = original(folder,job,i,times[pos])
             caption = 'Исходные цвета с тем же кадрированием, что в фильме.'
+        elif k == 'delta':
+            image,caption = depth_difference(proof(folder,'F',i,pos),proof(folder,'Z',i,pos))
         else:
             image = proof(folder,k,i,pos)
             reason = row.get('veto',{}).get(k)

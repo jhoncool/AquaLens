@@ -324,7 +324,9 @@ extension Studio {
       pipe.fileHandleForReading.readabilityHandler = nil
       DispatchQueue.main.async {
         defer {
-          try? FileManager.default.removeItem(at: tmp)
+          if proc.terminationStatus == 0, let output, !preview, let url = output.keepVerifiedMovie() {
+            self?.presentError("Готовое видео сохранено в папке проекта. " + url.path)
+          } else { try? FileManager.default.removeItem(at: tmp) }
           if settings.returnScenes { try? FileManager.default.removeItem(at: cache) }
         }
         guard let self, self.finishAgent() else { return }
@@ -345,6 +347,10 @@ extension Studio {
         }
         if preview, let output {
           self.showLocalPreview(output.directory)
+          return
+        }
+        guard item.targetVersion == SourceVersion(item.target) else {
+          self.presentError("Файл назначения изменился во время экспорта.")
           return
         }
         do {

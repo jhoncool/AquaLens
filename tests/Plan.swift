@@ -245,6 +245,35 @@ import Foundation
     precondition(full.analysis && full.review && full.zones && full.adaptive)
     precondition(full.launchResolve == colour.launchResolve)
     precondition(full.studio.closeResolve && full.studio.compare)
+    let savedDepth = colour.useDepth
+    colour.useDepth = true
+    for draft in [false,true] {
+      let whole = colour.wholeSettings(for: files[1], target: url, preview: draft)
+      let montage = colour.finishingOptions(preview: draft)
+      precondition(whole.studio.depth && montage.depth)
+      precondition(whole.studio.preview == draft && montage.preview == draft)
+      precondition(whole.studio.closeResolve == !draft && montage.closeResolve == !draft)
+      precondition(whole.scenes[0].colorLocked == true)
+    }
+    colour.useDepth = savedDepth
+    let dest = folder.appendingPathComponent("test.mp4")
+    let checked = try MontageOutput(destination: dest, automatic: false, launchResolve: false)
+    let bytes = Data([8,7,1])
+    try bytes.write(to: checked.movie)
+    let backup = checked.keepVerifiedMovie()
+    precondition(backup?.lastPathComponent == "AquaLens-Verified.mp4")
+    precondition((try? Data(contentsOf: backup!)) == bytes)
+    precondition(checked.keepVerifiedMovie() == nil)
+    let proof = checked.directory.appendingPathComponent("AquaLens-Best-Preview.mp4")
+    try bytes.write(to: proof)
+    let paused = checked.directory.appendingPathComponent("paused.json")
+    try Data(#"{"message":"Проверка времени","needsAccess":false,"bestPreview":"samples"}"#.utf8)
+      .write(to: paused)
+    precondition(colour.pausedFinish(in: checked.directory, retry: { _ in }))
+    precondition(colour.bestPreview == proof && colour.retryFinish != nil)
+    colour.error = nil
+    colour.retryFinish = nil
+    colour.bestPreview = nil
     colour.wholeReview = false
     let pinned = colour.wholeSettings(for: files[1], target: url, last: false)
     precondition(pinned.review && !pinned.studio.compare && !pinned.studio.closeResolve)

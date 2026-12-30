@@ -134,6 +134,24 @@ def prepare(folder, source, duration, trim, grade, cuts, settings):
     return job
 
 
+def audio_edits(expected, actual, original, rendered):
+    """Restore only a measured AAC edit lost while copying packets to MP4."""
+    filters = []
+    for i,(src,dst,before,after) in enumerate(zip(
+            expected['tracks'][1:],actual['tracks'][1:],original,rendered,strict=True)):
+        extra = dst[1]-src[1]
+        if abs(extra)<.002:
+            continue
+        if before is None or after is None or src[0]!=0 or dst[0]!=0:
+            return []
+        shift = before-after
+        if not 0 < shift <= .25 or abs(shift-extra) >= .002:
+            return []
+        ticks = f'round({shift:.12f}/TB)'
+        filters.extend([f'-bsf:a:{i}',f'setts=pts=PTS-{ticks}:dts=DTS-{ticks}'])
+    return filters
+
+
 def encode(folder, job, source, trim, codec, dest):
     clock_data = json.loads((folder/'source-clock.json').read_text())
     graded = folder/'D.mov'
@@ -149,18 +167,37 @@ def encode(folder, job, source, trim, codec, dest):
         if time <= 0:
             raise ValueError('Некорректная длительность последнего кадра')
         timing = f"setts=pts=PTS:dts=DTS:duration='if(eq(N,{last}),round({time:.12f}/TB),DURATION)'"
+        scale = str(Fraction(clock_data['unit']).denominator)
+        def mux(audio, target, filters=()):
+            result = sp.run(media.FF+['-copyts','-i',video,'-i',source,'-map','0:v:0','-map','1:a?',
+                '-c:v','copy','-bsf:v',timing,'-c:a',audio,*filters,'-video_track_timescale',scale,
+                '-movie_timescale',scale,'-movflags','+faststart',target])
+            if result.returncode:
+                return None
+            finished = clock(target)
+            finished['tracks'] = json.loads(sp.check_output([trim,'--track-times',target]))
+            if finished['size'] != job['size']:
+                raise ValueError('Изменился размер кадра')
+            return finished
+
         for audio in ('copy','aac'):
             target = Path(tmp)/(audio+'.mp4')
-            scale = str(Fraction(clock_data['unit']).denominator)
-            result = sp.run(media.FF+['-copyts','-i',video,'-i',source,'-map','0:v:0','-map','1:a?',
-                '-c:v','copy','-bsf:v',timing,'-c:a',audio,'-video_track_timescale',scale,
-                '-movie_timescale',scale,'-movflags','+faststart',target])
-            if not result.returncode:
-                finished = clock(target)
-                finished['tracks'] = json.loads(sp.check_output([trim,'--track-times',target]))
-                if finished['size'] != job['size']:
-                    raise ValueError('Изменился размер кадра')
-                assert_clock(clock_data,finished)
-                target.rename(dest)
-                return audio
+            finished = mux(audio,target)
+            if finished is None:
+                continue
+            if audio=='copy' and len(clock_data['tracks'])==len(finished['tracks']) and any(
+                    abs(a[1]-b[1])>=.002 for a,b in zip(clock_data['tracks'][1:],finished['tracks'][1:])):
+                def edits(path):
+                    return json.loads(sp.check_output([trim,'--audio-edits',path]))
+                filters = audio_edits(clock_data,finished,edits(source),edits(target))
+                if filters:
+                    report('Только цвет · восстанавливаем старт исходного звука AAC')
+                    target = Path(tmp)/'aligned.mp4'
+                    finished = mux(audio,target,filters)
+                    if finished is None:
+                        raise ValueError('Не удалось восстановить начало звука')
+                    audio = 'copy-aligned'
+            assert_clock(clock_data,finished)
+            target.rename(dest)
+            return audio
     raise ValueError('Не удалось сохранить звук')

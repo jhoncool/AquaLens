@@ -78,7 +78,7 @@ def combine(raw,base):
     return output
 
 
-def apply(rgb, powers, threshold, alpha=None):
+def apply(rgb, powers, threshold, alpha=None, depth=None):
     """Local preview of the Fusion nodes. Matte remains at the same presentation time."""
     water,reef,subject,light,contrast = powers
     ramp = lambda x:np.clip(x,0.,1.)
@@ -96,12 +96,18 @@ def apply(rgb, powers, threshold, alpha=None):
         elif layer=='hero':
             weight = 1.
             delta = .24*(image-y[...,None]) + .055*(y[...,None]-.40)
+        elif layer=='depth':
+            weight = 1.
+            delta = g[...,None]*np.array([-.12,.030,.055],np.float32)
         else:
             weight = 1.
             delta = (.07*light+.28*contrast*(y-.43))[...,None]
         return ramp(image+(gate*weight*strength)[...,None]*delta)
     prior = add(add(rgb,'water',water),'reef',reef)
     prior = add(prior,'light',1.)
+    if depth is not None:
+        plate = add(add(rgb,'depth',1.),'light',1.)
+        prior = prior+(plate-prior)*depth[...,None]
     if alpha is None:
         return prior
     fg = add(add(rgb,'hero',subject),'light',1.)

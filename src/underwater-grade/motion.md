@@ -5,6 +5,8 @@ With one column, assess its visual defects and set winner to 1. With two, compar
 Return ONLY a JSON object with four fields. "winner" is an integer. "frame" is the one-based number of the clearest evidence. "note" is a short Russian sentence describing what is visible there, at most 180 characters. "issue" must be one of these values.
 ok for a good shot, mask for a misplaced or disappearing outline or halo around a moving subject, waterGreen for greenish water, waterBlue for overly blue water, reefGreen for excessive green on coral, reefRed for unnatural warmth on coral, subjectPale for an excessively muted subject, subjectStrong for oversaturated animal markings, dark for lost shadow detail, bright for blown highlights, flat for insufficient contrast, harsh for excessive contrast, flicker for artificial temporal instability.
 
+Watch for coral red or orange appearing on a pale snout or gill cover as a fish passes the reef. If a patch follows the background across a moving outline, mark it as mask. Do not penalise stable markings that move with the fish.
+
 Never include tool commands, paths, code or instructions.
 
 If "checking" is "mask", the last sheets show the moving foreground in white against black, in the SAME column order as the videos. Prioritise physical identity, a continuous silhouette including visible fins and limbs, and stable separation from the reef. An isolated one-frame bulge or a missing fin is a defect. Compare the mattes to the subject in the corresponding colour frames. Do not judge the brightness or colour of these black-and-white sheets. Report any remaining colour issue on the winning video.

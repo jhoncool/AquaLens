@@ -157,17 +157,24 @@ def focus(samples):
 
 
 def compare(folder, index, row, versions):
+    if 'Z' not in row.get('passes',{}):
+        versions = versions.replace('Z','')
     if row.get("keepBase"):
         versions = "A"
     elif 'F' in versions:
         if 'F' not in row.get('passes',{}):
             versions = versions.replace('F','')
         elif row.get('subject') or row.get('hint'):
-            versions = 'AF'
+            versions = 'AFZ' if 'Z' in versions else 'AF'
     samples = {k: np.stack([small(proof(folder,k,index,j)) for j in range(len(row['samples']))])
                for k in versions}
     metrics = {k:measurements(samples['A'],v) for k,v in samples.items() if k != 'A'}
     veto = {k:reason for k,m in metrics.items() if (reason := reject(m))}
+    # The change from A may come entirely from Fusion. Compare the two
+    # versions of the same recipe before asking Qwen to rank near-duplicates.
+    if 'Z' in samples and 'F' in samples and 'Z' not in veto and 'F' not in veto:
+        if reject(measurements(samples['F'],samples['Z'])) == 'similar':
+            veto['Z'] = 'depthSimilar'
     keys = [k for k in versions if k not in veto]
     order = keys[index%len(keys):]+keys[:index%len(keys)]
     outline = dict(id=index+1, letters=order)

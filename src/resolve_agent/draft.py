@@ -27,7 +27,8 @@ def preview(folder,job,i,dest):
     points = row['control']
     size = [max(2,2*round(n*min(1.,960/max(job['size']))/2)) for n in job['size']]
     raw,base = [read(Path(f'{prefix}-{key}.mov'),points,size) for key in ('raw','base')]
-    power = row.get('passes',{}).get('F')
+    preferred = 'Z' if row.get('depth') else 'F'
+    power = row.get('passes',{}).get(preferred)
     local = base
     key = 'A'
     if power:
@@ -38,7 +39,7 @@ def preview(folder,job,i,dest):
             probe = np.zeros((len(points),*review.SIZE[::-1],3),np.float32)
             confidence = critic.temporal(probe,probe,layers.alpha(path,points,review.SIZE))
             if critic.risk(confidence):
-                failed = critic.correct(folder,job,i,'F','G','mask')
+                failed = critic.correct(folder,job,i,preferred,'G','mask')
                 if not failed:
                     path = Path(f'{prefix}-refined.mov')
                     confidence = critic.temporal(probe,probe,layers.alpha(path,points,review.SIZE))
@@ -48,17 +49,28 @@ def preview(folder,job,i,dest):
                 if key!='G':
                     power = None
         if power:
-            def predicted(j):
+            depth = layers.alpha(Path(f'{prefix}-depth.mov'),points,size) if row.get('depth') else None
+            def predicted(j, plate):
                 mask = None if matte is None else matte[j].astype(np.float32)/255.
-                rgb = water.apply(base[j].astype(np.float32)/255.,power,row['profile']['threshold'],mask)
+                near = None if plate is None else plate[j].astype(np.float32)/255.
+                rgb = water.apply(base[j].astype(np.float32)/255.,power,row['profile']['threshold'],mask,near)
                 return np.uint8(rgb*255.+.5)
-            candidate = np.stack([predicted(j) for j in range(len(points))])
             def series(frames):
                 return np.stack([review.small(Image.fromarray(frame)) for frame in frames])
-            veto = review.reject(review.measurements(series(base),series(candidate)))
+            candidate = np.stack([predicted(j,depth) for j in range(len(points))])
+            reference, test = series(base), series(candidate)
+            veto = review.reject(review.measurements(reference,test))
+            if depth is not None:
+                normal = np.stack([predicted(j,None) for j in range(len(points))])
+                regular = series(normal)
+                if (not review.reject(review.measurements(reference,regular))
+                        and (veto or review.reject(review.measurements(regular,test))=='similar')):
+                    preferred,candidate,veto = 'F',normal,None
+                    if key=='G' and key in row.get('useDepth',[]):
+                        row['useDepth'].remove(key)
             if not veto:
                 local = candidate
-                key = 'G' if key=='G' else 'F'
+                key = 'G' if key=='G' else preferred
             else:
                 key = 'A'
     # A time-ordered preview, not the source clock used for a final recording.
@@ -85,7 +97,10 @@ def write(folder,job,info,directory):
         cut = info['cuts'][i]
         source = escape(info['sources'][cut['source']])
         label = page.PROFILES.get(row.get('profile',{}).get('name'),'Закреплённый цвет')
-        desc = {'A':'Основа AquaLens','F':'Послойная коррекция','G':'Уточнённая маска'}[key]
+        desc = {'A':'Основа AquaLens','F':'Послойная коррекция','G':'Уточнённая маска',
+                'Z':'Послойная коррекция'}[key]
+        if row.get('depthStatus'):
+            desc += ' · '+page.depth_note(row,key)
         stamp = page.clock(30*row['controlTimes'][row['control'].index(row['anchor'])])
         links = ''.join(f'<figure><img src="{page.jpeg(image,720)}"><figcaption>{title}</figcaption></figure>'
                         for image,title in zip(images,['Исходник','Основа AquaLens','Выбранная проба']))

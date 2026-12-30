@@ -242,7 +242,7 @@ class CriticTests(FolderTest):
                          dict(issue='run'),dict(note=None),dict(frame='1'),dict(note='')]:
             self.assertIsNone(critic.parse(dict(valid,**patching),5,1))
 
-    def run_cycle(self,match,*,unsafe=False,spike=False):
+    def run_cycle(self,match,*,unsafe=False,spike=False,failed=None):
         clips = [dict(frames=30,anchor=15,samples=[2],control=[14,15,16],limits=[1.]*5,
                       layers=True,passes={'F':[.3,.2,.1,0.,0.]}) for _ in range(3)]
         clips[2]['keepBase']=True
@@ -267,11 +267,15 @@ class CriticTests(FolderTest):
             return dict(flicker=.07 if unsafe and k=='F' else .001,shapeSpike=.20 if spike and k=='F' else .001)
         def refine(*args,**kwargs):
             clips[0]['refined'] = dict(tracker='sam21',cost=.01,empty=0,events=0)
+        def revision(key,count):
+            self.assertEqual(count,1)
+            if key==failed:
+                raise RuntimeError('Interrupted extra proof')
         with patch.object(critic,'vote',side_effect=observe), patch.object(critic,'grade',side_effect=grade), \
                 patch.object(layers,'generate',side_effect=refine), \
                 patch.object(critic,'local_server',return_value=nullcontext()),patch.object(critic,'video'), \
                 patch.object(critic,'report'),patch.object(critic,'correct',wraps=critic.correct) as adjust:
-            critic.improve(self.work,job,result,lambda _:None,lambda k,n:self.assertEqual(n,1))
+            critic.improve(self.work,job,result,lambda _:None,revision)
             self.assertLessEqual(adjust.call_count,2)
         self.assertEqual(sum(i==1 for i,_ in labels),1)
         self.assertFalse(any(i==2 for i,_ in labels))
@@ -306,6 +310,19 @@ class CriticTests(FolderTest):
         choice,record,_ = self.run_cycle(lambda _:dict(winner=0,issue='ok'),unsafe=True)
         self.assertEqual(choice,'A')
         self.assertEqual(record['stop'],'unsafe')
+
+    def test_interrupted_revision_keeps_last_verified_choice_or_safe_base(self):
+        def match(order):
+            return dict(winner=order.index('G')+1,issue='waterGreen')
+        for key,expected in [('G','F'),('H','G')]:
+            choice,record,clip = self.run_cycle(match,failed=key)
+            self.assertEqual(choice,expected)
+            self.assertEqual(record['stop'],'revisionFailed')
+            self.assertNotIn(key,clip['passes'])
+        choice,record,clip = self.run_cycle(match,failed='G',spike=True)
+        self.assertEqual(choice,'A')
+        self.assertEqual(record['stop'],'unsafe')
+        self.assertNotIn('G',clip.get('useRefined',[]))
 
 
 class StrictExportTests(FolderTest):

@@ -10,11 +10,11 @@ from transport import execute
 
 VERSIONS = {'A': 'AquaLens', 'B': 'Fusion', 'C': 'Warm details',
             'D': 'Auto edit', 'E': 'White balance and contrast',
-            'F': 'Water reef and subject', 'G': 'Revision 1', 'H': 'Revision 2'}
+            'F': 'Water reef and subject', 'Z': 'Relative depth', 'G': 'Revision 1', 'H': 'Revision 2'}
 
 
 def active(row, version):
-    return version not in ('G','H') or version in row.get('passes',{})
+    return version not in ('Z','G','H') or version in row.get('passes',{})
 
 
 def job(folder, version):
@@ -41,9 +41,16 @@ def job(folder, version):
                 or points != sorted(set(points))):
             raise ValueError('Invalid control frames')
         for key, powers in row.get('passes',{}).items():
-            if key not in ('F','G','H') or not (isinstance(powers,list) and len(powers)==5
+            if key not in ('F','Z','G','H') or not (isinstance(powers,list) and len(powers)==5
                     and all(type(v) in (int,float) and -1 <= v <= 1 for v in powers)):
                 raise ValueError('Invalid layer strength')
+        use = row.get('useDepth',[])
+        passes = row.get('passes',{})
+        if (not isinstance(use,list) or len(use)>3
+                or any(k not in ('Z','G','H') or k not in passes for k in use)
+                or ('Z' in passes)!=('Z' in use) or bool(use)!=bool(row.get('depth'))
+                or (use and ('Z' not in use or row.get('keepBase') or passes['Z']!=passes.get('F')))):
+            raise ValueError('Invalid depth variant')
         if mix is not None and not (len(mix) == 3 and all(
                 type(x) in (float, int) and math.isfinite(x) and lo <= x <= hi
                 for x, (lo, hi) in zip(mix, ((-.1,.1),(0,.2),(1.,1.4))))):
@@ -53,11 +60,11 @@ def job(folder, version):
                 type(x) in (float, int) and math.isfinite(x) and lo <= x <= hi
                 for x, (lo, hi) in zip(cdl, [(0.9,1.25)]*3 + [(-.14,0.), (1.,1.08)]))):
             raise ValueError('Invalid colour correction')
-        for layer in ('base', 'raw', 'subject', 'refined'):
-            if layer in ('subject','refined') and not row.get(layer):
+        for layer in ('base', 'raw', 'subject', 'refined', 'depth'):
+            if layer in ('subject','refined','depth') and not row.get(layer):
                 continue
             path = folder/'media'/f"{spec['run']}-{i:03}-{layer}.mov"
-            if not path.is_file() or path.resolve().parent != folder/'media':
+            if path.is_symlink() or not path.is_file() or path.resolve().parent != folder/'media':
                 raise ValueError('Missing media')
         total += n
     if total > (2_000_000 if whole else 5400):
@@ -95,14 +102,14 @@ def assemble(folder, version):
     choices = [version]*len(clips)
     if version == 'D':
         choices = json.loads((folder/'choices.json').read_text())['choices']
-    if len(choices) != len(clips) or any(k not in ('A', 'B', 'C', 'E','F','G','H') for k in choices):
+    if len(choices) != len(clips) or any(k not in ('A', 'B', 'C', 'E','F','Z','G','H') for k in choices):
         raise ValueError('Invalid selection')
     rows = []
     for i,(row, key) in enumerate(zip(clips, choices),1):
         if not active(row,version):
             continue
         powers = row.get('passes',{}).get(key)
-        if version=='D' and ((key in ('F','G','H') and not powers)
+        if version=='D' and ((key in ('F','Z','G','H') and not powers)
                             or (row.get('keepBase') and key!='A')):
             raise ValueError('No approved correction for this shot')
         if key=='F' and not powers:
@@ -114,13 +121,15 @@ def assemble(folder, version):
         if not mix and key in ('B','C'):
             key = 'A'
         threshold = row.get('profile',{}).get('threshold',-.025)
-        rows.append(('{%d,"%s",'+','.join(['%.5f']*8)+',%d,"%s",'+','.join(['%.5f']*6)+'}') %
-                    (row['frames'],key,*(mix or [0,0,1]),*row['cdl'],i,matte,*(powers or [0]*5),threshold))
+        depth = 'depth' if key in row.get('useDepth',[]) else ''
+        rows.append(('{%d,"%s",'+','.join(['%.5f']*8)+',%d,"%s",'+','.join(['%.5f']*6)+',"%s"}') %
+                    (row['frames'],key,*(mix or [0,0,1]),*row['cdl'],i,matte,*(powers or [0]*5),threshold,depth))
     if not rows:
         raise ValueError('Empty correction')
     script = '\n'.join(Path(__file__).with_name(file).read_text()
                        for file in ('mixer.lua','assemble.lua'))
-    return execute(prelude(folder,spec,version)+'local cuts={'+','.join(rows)+'}\n'+script, 280)
+    return execute(prelude(folder,spec,version)+'local cuts={'+','.join(rows)+'}\n'+script,
+                   280, timeline_change=True)
 
 
 def proofs(folder, version, *, motion=False):

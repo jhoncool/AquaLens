@@ -33,6 +33,7 @@ class ConsoleTests(unittest.TestCase):
     def setUp(self):
         self.session = dict(name='AquaLens Auto 0123456789',id='expected')
         self.desktop = Mock()
+        self.desktop.ConsoleError = transport.console.ConsoleError
         self.desktop._resolve_pid.return_value = 57
         self.desktop.is_resolve.return_value = False
         self.entry = {'AXFocused':True,'AXValue':''}
@@ -101,6 +102,126 @@ class ConsoleTests(unittest.TestCase):
         self.assertTrue(code.endswith('return {ok=true}'))
         self.desktop._activate.assert_not_called()
 
+    def test_only_the_permitted_background_console_can_reopen_once(self):
+        quiet = self.desktop._quiet
+        handle = quiet._console.return_value
+        quiet._console.return_value = None
+        def reopen():
+            quiet._console.return_value = handle
+        quiet.open_window.side_effect = reopen
+        with patch.dict(transport.os.environ,AQUALENS_CONSOLE_PID='57'),patch.object(transport.time,'sleep'):
+            self.assertTrue(transport.settled(57))
+            quiet.open_window.assert_called_once_with()
+            self.desktop.exec_lua.assert_not_called()
+            self.desktop._activate.assert_not_called()
+
+    def test_never_reopen_a_hidden_console_in_another_or_busy_project(self):
+        quiet = self.desktop._quiet
+        quiet._console.return_value = None
+        with patch.object(transport.time,'sleep'),patch.dict(transport.os.environ,AQUALENS_CONSOLE_PID=''):
+            for permit in ('','90'):
+                transport.os.environ['AQUALENS_CONSOLE_PID'] = permit
+                self.assertFalse(transport.settled(57))
+            transport.os.environ['AQUALENS_CONSOLE_PID'] = '57'
+            for panel in [dict(AXModal=True),dict(AXTitle='Another project',AXSubrole='AXStandardWindow')]:
+                self.windows.append(panel)
+                self.assertFalse(transport.settled(57))
+                self.windows.pop()
+            self.desktop.is_resolve.return_value = True
+            self.assertFalse(transport.settled(57))
+            quiet.open_window.assert_not_called()
+            self.desktop.exec_lua.assert_not_called()
+
+    def test_console_can_settle_after_the_pilot_lock_but_return_is_never_replayed(self):
+        quiet = self.desktop._quiet
+        quiet.pid = 57
+        entry = Mock()
+        entry.get.side_effect = self.entry.get
+        entry.set.side_effect = self.entry.__setitem__
+        handle = self.popup,entry,{}
+        quiet._console.side_effect = [None,handle,handle]
+        with patch.object(transport.time,'sleep'),patch.object(transport.keys,'press_return',return_value=True) as send:
+            self.assertTrue(transport.press('request',pid=57))
+            self.assertEqual(self.entry['AXValue'],'request')
+            with self.assertRaises(transport.console.ConsoleError):
+                transport.press('request',own_key=True,pid=57)
+            send.assert_called_once_with(57)
+        self.desktop._activate.assert_not_called()
+
+    def test_reply_recovery_only_reads_the_outstanding_request(self):
+        quiet = self.desktop._quiet
+        handle = quiet._console.return_value
+        quiet._console.side_effect = [None,handle]
+        reply = object()
+        quiet.read.return_value = reply
+        with patch.object(transport.time,'sleep'),patch.object(transport.keys,'press_return') as send:
+            self.assertIs(transport.background_reply('check',pid=57),reply)
+            quiet.read.assert_called_once_with('check')
+            with self.assertRaisesRegex(RuntimeError,'reply unavailable'):
+                transport.background_reply('check',pid=58)
+            quiet.read.assert_called_once_with('check')
+            send.assert_not_called()
+        self.desktop._activate.assert_not_called()
+
+    def test_timeline_wait_does_not_touch_the_input_while_pane_takes_focus(self):
+        handle = self.desktop._quiet._console.return_value
+        self.desktop._quiet._console.side_effect = [handle,handle,(self.popup,{'AXFocused':False},{})]
+        with patch.object(transport.time,'sleep') as wait:
+            transport.wait_timeline(57)
+        self.assertEqual(wait.call_count,3)
+        self.desktop.exec_lua.assert_not_called()
+        self.desktop._quiet.open_window.assert_not_called()
+
+    def test_focus_loss_before_return_can_retract_only_our_unsent_text(self):
+        quiet = self.desktop._quiet
+        quiet.pid = 57
+        field,win = Mock(),Mock()
+        field.get.side_effect = self.entry.get
+        win.get.side_effect = self.popup.get
+        quiet._console.return_value = (win,field,{})
+        for scenario in ('lost','edited','postFailed'):
+            self.entry.update(AXValue='',AXFocused=True)
+            changes = []
+            def assign(key,value):
+                self.entry[key] = value
+                if key=='AXValue':
+                    changes.append(value)
+                    if len(changes)==1 and scenario!='postFailed':
+                        self.entry['AXFocused'] = False
+                        if scenario=='edited':
+                            self.entry[key] = 'work in progress'
+            field.set.side_effect = assign
+            with patch.object(transport.time,'sleep'), \
+                    patch.object(transport.keys,'press_return',return_value=scenario!='postFailed') as send:
+                if scenario=='lost':
+                    self.assertTrue(transport.press('request',pid=57))
+                    self.assertEqual(changes,['request','','request'])
+                    send.assert_called_once_with(57)
+                else:
+                    with self.assertRaises(transport.console.ConsoleError):
+                        transport.press('request',pid=57)
+                    if scenario=='edited':
+                        self.assertEqual(self.entry['AXValue'],'work in progress')
+                        send.assert_not_called()
+                    else:
+                        self.assertEqual(changes,['request',''])
+                        send.assert_called_once_with(57)
+
+    def test_timeline_focus_can_settle_without_replaying_a_command(self):
+        self.desktop.lua_string.side_effect = json.dumps
+        self.desktop.exec_lua.return_value.result_truncated = False
+        self.desktop.exec_lua.return_value.ok = True
+        handle = self.desktop._quiet._console.return_value
+        self.desktop._quiet._console.side_effect = [None,handle]
+        with patch.object(transport.time,'sleep'):
+            transport.execute('return {}')
+        self.assertEqual(self.desktop.exec_lua.call_count,1)
+        self.desktop._quiet._console.side_effect = [None,handle]
+        self.desktop._resolve_pid.side_effect = [57,57,57,90]
+        with patch.object(transport.time,'sleep'),self.assertRaises(RuntimeError):
+            transport.execute('return {}')
+        self.assertEqual(self.desktop.exec_lua.call_count,1)
+
 
 class TimelineTests(unittest.TestCase):
     def setUp(self):
@@ -121,6 +242,7 @@ class TimelineTests(unittest.TestCase):
         with patch.object(timeline,'execute') as run:
             (self.work/'choices.json').write_text(json.dumps(dict(choices=['C'])))
             timeline.assemble(self.work,'D')
+            self.assertTrue(run.call_args.kwargs['timeline_change'])
             self.assertIn('{90,"C",0.05000,0.03000,1.10000',run.call_args.args[0])
             for choice in ([],['D'],['select *'],['A','B']):
                 (self.work/'choices.json').write_text(json.dumps(dict(choices=choice)))
@@ -170,6 +292,32 @@ class TimelineTests(unittest.TestCase):
         with patch.object(timeline,'execute') as run,self.assertRaises(ValueError):
             timeline.assemble(self.work,'D')
         run.assert_not_called()
+
+    def test_depth_is_opt_in_per_timeline_and_never_a_supplied_path(self):
+        patch_values = [.2,.4,.1,0.,0.]
+        self.clip.update(depth={'model':'test'},useDepth=['Z'],passes={'F':patch_values,'Z':patch_values})
+        self.write()
+        plate = self.work/'media/0123456789-001-depth.mov'
+        with patch.object(timeline,'execute') as run:
+            with self.assertRaises(ValueError):
+                timeline.assemble(self.work,'Z')
+            plate.symlink_to(plate.with_name('0123456789-001-base.mov'))
+            with self.assertRaises(ValueError):
+                timeline.assemble(self.work,'Z')
+            plate.unlink()
+            plate.touch()
+            for use in (['A'],['F','Z'],['G'],[],['Z','../x']):
+                with patch.dict(self.clip,useDepth=use):
+                    self.write()
+                    with self.assertRaises(ValueError):
+                        timeline.assemble(self.work,'Z')
+            run.assert_not_called()
+            self.write()
+            (self.work/'choices.json').write_text('{"choices":["Z"]}')
+            for version in ('D','F','A','Z'):
+                timeline.assemble(self.work,version)
+                row = run.call_args.args[0].split('local cuts=',1)[1].splitlines()[0]
+                self.assertEqual('"depth"' in row,version in ('D','Z'))
 
     def test_release_needs_saved_idle_project_and_unchanged_process(self):
         status = dict(id='mine',saved=True,idle=True)

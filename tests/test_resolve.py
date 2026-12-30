@@ -641,6 +641,26 @@ class FallbackTests(unittest.TestCase):
         backup.assert_not_called()
         self.assertFalse(self.out.exists())
 
+    def test_console_grant_is_limited_to_one_locked_folder_and_launch(self):
+        runtime = self.folder/'runtime'
+        (runtime/'bin').mkdir(parents=True)
+        (runtime/'bin/python').touch()
+        reply = SimpleNamespace(returncode=0,stdout=json.dumps(dict(data=dict(pid=72))))
+        with patch.object(finish,'RUNTIME',runtime),patch.object(finish.subprocess,'run',return_value=reply) as bridge:
+            def allowed(folder):
+                finish.call(folder,[dict(tool='archive')],2)
+                return '--console' in bridge.call_args.args[0]
+            finish.connect(self.folder,True)
+            self.assertFalse(allowed(self.folder))
+            with finish.workspace():
+                finish.connect(self.folder,True)
+                self.assertTrue(allowed(self.folder))
+                self.assertFalse(allowed(runtime))
+                finish.connect(self.folder,False)
+                self.assertFalse(allowed(self.folder))
+                finish.connect(self.folder,True)
+            self.assertFalse(allowed(self.folder))
+
     def test_only_the_current_process_can_own_the_project(self):
         runtime = self.folder/'runtime'
         (runtime/'bin').mkdir(parents=True)

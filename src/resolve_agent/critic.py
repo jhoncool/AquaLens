@@ -197,6 +197,7 @@ def correct(folder,job,i,choice,iteration,issue):
     steps = row.setdefault('passes',{})
     values = list(steps.get(choice,[0.]*5))
     refined = choice in row.get('useRefined',[])
+    depth = choice in row.get('useDepth',[]) and issue!='flicker'
     if issue=='mask':
         subject = row.get('subject')
         if not subject or subject.get('tracker')=='manual' or not row.get('hint'):
@@ -229,11 +230,14 @@ def correct(folder,job,i,choice,iteration,issue):
         return 'unknown'
     if not any(values) or any(
             prev==values and (name in row.get('useRefined',[]))==refined
+            and (name in row.get('useDepth',[]))==depth
             for name,prev in steps.items()):
         return 'unchanged'
     steps[iteration] = values
     if refined:
         row.setdefault('useRefined',[]).append(iteration)
+    if depth:
+        row['useDepth'].append(iteration)
     row['checking'] = iteration
     row['checkingIssue'] = issue
     return None
@@ -294,7 +298,20 @@ def improve(folder,job,verdict,controls,revision):
             break
         save(folder,'job.json',job)
         save(folder,'choices.json',verdict)
-        revision(key,len(pending))
+        try:
+            revision(key,len(pending))
+        except ERRORS:
+            # Never promote a partial revision. The last verified recipe
+            # still passes through the D timeline, render and MP4 checks.
+            report('Повторная проба не готова · возвращаем проверенный вариант')
+            for i in pending:
+                row = clips[i]
+                row['passes'].pop(key,None)
+                for field in ('useDepth','useRefined'):
+                    if key in row.get(field,[]):
+                        row[field].remove(key)
+                records[i]['stop'] = 'revisionFailed'
+            break
         with local_server(root):
             for i,issue in pending.items():
                 record,row = records[i],clips[i]

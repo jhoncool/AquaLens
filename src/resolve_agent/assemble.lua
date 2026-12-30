@@ -26,8 +26,11 @@ assert(pool:SetCurrentFolder(bin))
 local byName={}
 for _,v in ipairs(bin:GetClipList()) do byName[v:GetName()]=v end
 local paths={}
+local depth,depthEffects={},{}
+local upperTrack=2
 for _,c in ipairs(cuts) do
-    for _,layer in ipairs({"base","raw",c[12]}) do
+    if c[19]~="" then upperTrack=3 end
+    for _,layer in ipairs({"base","raw",c[12],c[19]}) do
         if layer~="" and not byName[file(c[11],layer)] then
             paths[#paths+1]=dir.."media/"..file(c[11],layer)
         end
@@ -65,29 +68,39 @@ for i,c in ipairs(cuts) do
     elseif separated(c) then
         corrections(original[i],c,false)
     end
+    if c[19]~="" then
+        local media=assert(byName[file(c[11],c[19])])
+        media:SetClipProperty("Alpha mode","Straight")
+        depth[#depth+1]={mediaPoolItem=media,startFrame=0,endFrame=c[1],
+                         mediaType=1,trackIndex=2,recordFrame=cursor}
+        depthEffects[#depthEffects+1]=c
+    end
     if c[2]=="B" or c[2]=="C" or c[12]~="" then
         local layer=c[12]~="" and c[12] or "raw"
         local media=assert(byName[file(c[11],layer)])
         if c[12]~="" then media:SetClipProperty("Alpha mode","Straight") end
         upper[#upper+1]={mediaPoolItem=media,startFrame=0,
-                        endFrame=c[1],mediaType=1,trackIndex=2,recordFrame=cursor}
+                        endFrame=c[1],mediaType=1,trackIndex=upperTrack,recordFrame=cursor}
         effects[#effects+1]=c
     end
     cursor=cursor+c[1]
 end
 t:SetTrackName("video",1,"AquaLens")
-if #upper>0 then
+local function overlay(items,effects,track,label,isDepth)
+    if #items==0 then return end
     assert(t:AddTrack("video"),"new video layer")
-    t:SetTrackName("video",2,"Fusion - Subject / RGB")
-    local added=pool:AppendToTimeline(upper)
-    assert(added and #added==#upper,"added clips")
-    local clips=t:GetItemListInTrack("video",2)
-    assert(#clips==#upper,"V2 count")
+    t:SetTrackName("video",track,label)
+    local added=pool:AppendToTimeline(items)
+    assert(added and #added==#items,"added clips")
+    local clips=t:GetItemListInTrack("video",track)
+    assert(#clips==#items,"overlay count")
     for i,v in ipairs(clips) do
         local c=effects[i]
-        assert(v:GetStart()==upper[i].recordFrame and v:GetDuration()==c[1],"V2 sync")
-        assert(v:GetName()==upper[i].mediaPoolItem:GetName(),"V2 source")
-        if separated(c) then
+        assert(v:GetStart()==items[i].recordFrame and v:GetDuration()==c[1],"overlay sync")
+        assert(v:GetName()==items[i].mediaPoolItem:GetName(),"overlay source")
+        if isDepth then
+            corrections(v,c,"depth")
+        elseif separated(c) then
             corrections(v,c,true)
         else
             local comp=assert(v:AddFusionComp(),"comp")
@@ -101,6 +114,8 @@ if #upper>0 then
         end
     end
 end
+overlay(depth,depthEffects,2,"Fusion - Relative depth",true)
+overlay(upper,effects,upperTrack,"Fusion - Subject / RGB",false)
 assert(t:GetEndFrame()==cursor,"end mismatch")
 assert(pm:SaveProject(),"save")
-return {name=name,frames=cursor-start,shots=#original,overlays=#upper,audio=t:GetTrackCount("audio")}
+return {name=name,frames=cursor-start,shots=#original,overlays=#upper,depth=#depth,audio=t:GetTrackCount("audio")}

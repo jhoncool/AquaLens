@@ -7,7 +7,7 @@ import subprocess as sp
 import tempfile
 
 from reel import report
-from . import critic, finish, layers, media, recording, review, water as water_profile
+from . import critic, depth, finish, layers, media, recording, recovery, review, water as water_profile
 from . import report as page
 
 DEFAULT_DETAIL = dict(fish=.80,distant=.45,fins=.65,spots=.75,body=.50,bars=.55,water=0.)
@@ -70,6 +70,8 @@ def decorate(folder,job,settings,options,grades):
         preset = row['profile']
         row['passes'] = dict(F=[round(water*preset['water'],4),round(reef*preset['reef'],4),
                                 round(hero*.52,4),0.,0.])
+    if options.get('depth') is True:
+        depth.prepare(folder,job)
     critic.save(folder,'job.json',job)
 
 
@@ -80,9 +82,30 @@ def compare(folder,job):
         if any(not c.get('keepBase') and not c.get('hint') and not c.get('subject') for c in clips):
             versions += 'BCE' if any(c['mix'] for c in clips) else 'E'
         versions += 'F'
+        if any(c.get('depth') for c in clips):
+            versions += 'Z'
     for n,key in enumerate(versions,1):
         report(f'Resolve · пробы {n} из {len(versions)}')
-        finish.call(folder,[finish.action('assemble',key),finish.action('proofs',key)],400+60*len(clips))
+        try:
+            finish.call(folder,[finish.action('assemble',key),finish.action('proofs',key)],400+60*len(clips))
+            if key=='Z':
+                for i,row in enumerate(clips):
+                    if row.get('depth'):
+                        for j in range(len(row['samples'])):
+                            review.proof(folder,key,i,j).close()
+        except ERRORS:
+            if key!='Z':
+                raise
+            # The ordinary F timeline and proofs have already succeeded.
+            # Discard an incomplete optional pass without resending a command.
+            report('Проба глубины не готова · продолжаем с проверенными слоями')
+            versions = versions.replace('Z','')
+            for row in clips:
+                if row.pop('depth',None):
+                    row.pop('useDepth',None)
+                    row['passes'].pop('Z',None)
+                    row['depthStatus'] = 'proofFailed'
+            critic.save(folder,'job.json',job)
     verdict = review.choose(folder,versions)
     def controls(key):
         finish.call(folder,[finish.action('controls',key)],400+120*len(clips))
@@ -96,7 +119,7 @@ def compare(folder,job):
     return verdict
 
 
-def paused(directory,stage,error):
+def paused(directory,stage,error,preview=None):
     reason = finish.reason(error)
     message = page.LOCAL_REASONS.get(reason)
     if not message:
@@ -108,9 +131,22 @@ def paused(directory,stage,error):
             'render':'Resolve не закончил рендер.',
             'verify':'Проверка кадров, звука или времени не прошла.',
         }[stage]
+    if stage=='verify' and reason in ('Изменилось время показа кадров','Изменилась длительность видео',
+            'Изменилось число звуковых дорожек','Изменилась синхронизация звука',
+            'Не удалось восстановить начало звука','Не удалось сохранить звук',
+            'Изменился размер кадра','Unexpected audio duration','Unexpected video duration or sync'):
+        message = {'Unexpected audio duration':'Не совпала длительность звука',
+                   'Unexpected video duration or sync':'Не совпали временные метки видео'}.get(reason,reason)+'.'
+    if preview=='render':
+        message += ' Сохранена полная проба изображения без звука, 30 кадров/с.'
+    elif preview=='samples':
+        message += ' Сохранена видеопроба из контрольных кадров без звука.'
+    elif preview=='local':
+        message += ' Сохранена локальная проба цвета AquaLens без звука. В Resolve её проверить не удалось.'
     report('Экспорт приостановлен · '+message)
     with (directory/'paused.json').open('x') as f:
-        json.dump(dict(stage=stage,message=message,needsAccess=reason=='Accessibility permission unavailable'),
+        json.dump(dict(stage=stage,message=message,bestPreview=preview,
+                       needsAccess=reason=='Accessibility permission unavailable'),
                   f,ensure_ascii=False)
 
 
@@ -133,6 +169,7 @@ def run(out,trim,codec,launch,settings,options,info,*,montage=None,whole=None):
     if out.exists() or (out.parent/'result.json').exists():
         raise FileExistsError('Результат уже существует')
     preview = options.get('preview') is True
+    job = verdict = None
     try:
         with ExitStack() as context:
             if preview:
@@ -185,13 +222,18 @@ def run(out,trim,codec,launch,settings,options,info,*,montage=None,whole=None):
             info.update(choices=verdict['choices'],run=job['run'],proofEngine='Resolve',
                         packagingEngine='AquaLens',engine='Resolve',
                         recipes=dict(A='AquaLens',B='RGB',C='Selective RGB',E='ASC CDL',
-                                     F='Fusion',G='Fusion 1',H='Fusion 2'))
+                                     F='Fusion',Z='Fusion + relative depth',G='Fusion 1',H='Fusion 2'))
             for row,cut,record in zip(job['clips'],info['cuts'],verdict['shots'],strict=True):
                 choice = verdict['choices'][record['id']-1]
                 mask = 'refined' if choice in row.get('useRefined',[]) else 'subject'
                 cut.update(choice=choice,profile=row.get('profile'),mask=row.get(mask),maskStatus=row.get('maskStatus'),
                            maskUsed=choice in row.get('passes',{}) and bool(row.get(mask)),
+                           depth=row.get('depth'),depthStatus=row.get('depthStatus'),
+                           depthUsed=choice in row.get('useDepth',[]),
                            history=record['history'],stop=record['stop'],control=record.get('control'))
+            info.update(depthRequested=options.get('depth') is True,
+                        depthAvailable=sum(bool(c.get('depth')) for c in info['cuts']),
+                        depthUsed=sum(c['depthUsed'] for c in info['cuts']))
             info['needsReview'] = sum(c['stop'] not in ('ok','locked') for c in info['cuts'])
             stage = 'render'
             report('DaVinci Resolve · рендер проверенной версии')
@@ -200,13 +242,9 @@ def run(out,trim,codec,launch,settings,options,info,*,montage=None,whole=None):
                 raise RuntimeError('Incomplete render')
             stage = 'verify'
             with tempfile.TemporaryDirectory(dir=out.parent) as temp:
-                movie = Path(temp)/'film.mp4'
-                if whole:
-                    info['audioMode'] = recording.encode(folder,job,source,trim,codec,movie)
-                else:
-                    media.encode(folder,'D',movie,codec)
-                report('Сверяем MP4 и выбранные пробы Resolve')
-                info['verification'] = review.verify_export(folder,job,verdict['choices'],movie)
+                movie,stats = recovery.package(folder,job,verdict['choices'],Path(temp),codec,
+                                                source=source if whole else None,trim=trim)
+                info.update(stats)
                 try:
                     info['maskLibrary'] = layers.library(folder,job,verdict['choices'])
                 except ERRORS:
@@ -221,15 +259,17 @@ def run(out,trim,codec,launch,settings,options,info,*,montage=None,whole=None):
                 if options.get('closeResolve',True):
                     report('Сохраняем проект и закрываем DaVinci Resolve')
                     info['resolveClosed'] = close_resolve(folder,trim)
+                metadata = Path(temp)/'result.json'
+                metadata.write_text(json.dumps(info,ensure_ascii=False,allow_nan=False,indent=2))
+                movie.rename(out)
                 try:
+                    metadata.rename(out.parent/'result.json')
                     (folder/'D.mov').unlink(missing_ok=True)
                 except OSError:
-                    info['cleanupFailed'] = True
-                with (out.parent/'result.json').open('x') as f:
-                    json.dump(info,f,ensure_ascii=False,allow_nan=False,indent=2)
-                movie.rename(out)
+                    report('Фильм проверен · служебные файлы остались в папке проекта')
             report('Готово · DaVinci Resolve')
     except ERRORS as error:
         if not preview:
-            paused(out.parent,stage,error)
+            best = recovery.preserve(folder,stage,job,verdict)
+            paused(out.parent,stage,error,best)
         raise
