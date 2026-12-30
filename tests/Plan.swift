@@ -35,6 +35,10 @@ import Foundation
     s.readMontageResult(in: first.directory)
     precondition(s.colorReport == html && s.finishStatus.contains("DaVinci Resolve"))
     precondition(s.finishStatus.contains("AquaLens — 1") && s.finishStatus.contains("Resolve — 2"))
+    try Data(#"{"engine":"Resolve","proofEngine":"Resolve","choices":["F","G","A"],"resolveClosed":false,"maskLibrary":2,"needsReview":1}"#.utf8).write(to: result)
+    s.readMontageResult(in: first.directory)
+    precondition(s.finishStatus.contains("MP4 в AquaLens") && s.finishStatus.contains("остался открыт"))
+    precondition(s.lastMasks?.lastPathComponent == "Masks")
     let fallback = #"{"engine":"AquaLens","explanation":"Нет доступа","fallback":"Accessibility permission unavailable","report":true}"#
     try Data(fallback.utf8).write(to: second.directory.appendingPathComponent("result.json"))
     s.readMontageResult(in: second.directory)
@@ -226,17 +230,25 @@ import Foundation
     precondition(!cut.showsTurtleLooks)
     var turtles = legacy
     turtles.shots = [scene(grade), scene(grade), scene(grade)]
+    turtles.shots[0].colorLocked = true
     turtles.shots[0].turtleLook = .seabed
     turtles.shots[1].turtleLook = .shell
     let selected = try SavedPlan(files: files, options: options, proposal: turtles)
     try JSONEncoder().encode(selected).write(to: url)
     let loaded = try SavedPlan.read(url)
+    precondition(loaded.proposal.shots[0].colorLocked == true)
     precondition(loaded.proposal.shots.map(\.turtleLook) == [.seabed, .shell, nil])
     let colour = Studio()
     colour.restore(loaded, files)
     let full = colour.wholeSettings(for: files[1], target: url)
+    precondition(full.scenes[0].colorLocked == true)
     precondition(full.analysis && full.review && full.zones && full.adaptive)
     precondition(full.launchResolve == colour.launchResolve)
+    precondition(full.studio.closeResolve && full.studio.compare)
+    colour.wholeReview = false
+    let pinned = colour.wholeSettings(for: files[1], target: url, last: false)
+    precondition(pinned.review && !pinned.studio.compare && !pinned.studio.closeResolve)
+    colour.wholeReview = true
     precondition(full.scenes.map(\.turtleLook) == [.seabed, .shell, nil])
     precondition(full.scenes[0].grade?.colonies == [selection])
     let preview = colour.wholePreviewGrade(full.scenes[0], base: .free, colonies: [], details: true)

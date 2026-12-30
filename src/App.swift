@@ -87,7 +87,7 @@ struct Home: View {
   @ObservedObject var s: Studio
 
   private var resolveHelp: String {
-    "Действует для автомонтажа и сравнения проб в режиме «Только цвет». Resolve может ненадолго выйти на передний план. Если запуск выключен, доступно только готовое фоновое подключение. Без связи фильм соберёт AquaLens."
+    "Для экспорта с цветом нужен Resolve. Если запуск выключен, доступно только готовое фоновое подключение. После рендера AquaLens сохранит служебный проект и закроет Resolve, если он свободен."
   }
 
   private var header: some View {
@@ -114,6 +114,15 @@ struct Home: View {
             .help(resolveHelp)
           Button("Проверить Resolve…", action: s.checkResolve)
             .help("Проверить связь с редактором без анализа видео и экспорта фильма.")
+          Toggle("Выделять героев через SAM", isOn: $s.useSAM)
+            .help("Локальное выделение и сопровождение героя для обоих режимов. Увеличивает время обработки.")
+          Button("Выбрать маски sam-ui…", action: s.chooseMasks)
+          if s.maskLibrary != nil {
+            Button("Отключить ручные маски") { s.maskLibrary = nil }
+          }
+          if let masks = s.lastMasks {
+            Button("Показать библиотеку масок") { NSWorkspace.shared.open(masks) }
+          }
           Divider()
         }
         Picker("Агент", selection: Binding(get: { s.agent }, set: { s.chooseAgent($0) })) {
@@ -316,13 +325,7 @@ struct Home: View {
     .sheet(isPresented: $s.editingReel) {
       MontageSheet(s: s).interactiveDismissDisabled(s.analyzing)
     }
-    .alert(
-      "AquaLens", isPresented: Binding(get: { s.error != nil }, set: { if !$0 { s.error = nil } })
-    ) {
-      Button("OK") { s.error = nil }
-    } message: {
-      Text(s.error ?? "")
-    }
+    .modifier(StudioAlert(s: s, inMontage: false))
   }
 }
 

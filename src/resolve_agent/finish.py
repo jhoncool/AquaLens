@@ -124,7 +124,7 @@ def produce(folder, job):
     return verdict
 
 
-def automatic(inputs, settings, shots, out, trim, *, launch=False, manual_movie=None):
+def automatic(inputs, settings, shots, out, trim, *, launch=False, manual_movie=None, studio=None):
     """Finish one cut in a dedicated directory, regardless of how editing began."""
     if os.environ.get('AQUALENS_AGENT','qwen') != 'qwen':
         raise ValueError('Сравнение цвета работает только локально')
@@ -140,6 +140,9 @@ def automatic(inputs, settings, shots, out, trim, *, launch=False, manual_movie=
         color_report.movie_link(info)
     plan = dict(settings,mode='mixed')
     if settings.get('grade', True):
+        if studio is not None:
+            from .studio import run
+            return run(out,trim,plan.get('codec','hevc'),launch,plan,studio,info,montage=(inputs,shots))
         finish_color(inputs, plan, shots, out, trim, folder, info, launch)
     else:
         info.update(engine='AquaLens',fallback='Colour disabled',mixer='none')

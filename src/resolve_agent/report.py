@@ -10,16 +10,32 @@ from PIL import Image
 
 from reel import FPS
 from .media import FF
-from .review import proof
+from .review import proof, detail_crop
 
 NAME = 'AquaLens-Color.html'
-TITLES = dict(raw='Исходный цвет', A='A · Основа', B='B · Микшер', C='C · Слой', E='E · Контраст')
+TITLES = dict(raw='Исходный цвет', A='A · Основа', B='B · Микшер', C='C · Слой', E='E · Контраст',
+              F='F · Слои',G='G · Правка 1',H='H · Правка 2')
+PROFILES = dict(blue='Синяя вода',green='Зелёная вода',cyan='Бирюзовая вода',reef='Риф',
+                wreck='Затонувший объект',lowLight='Слабое освещение',lamp='Фонарь')
+ISSUES = dict(mask='Контур героя',waterBlue='Избыток синего',waterGreen='Зелень в воде',
+              reefGreen='Зелень на рифе',reefRed='Избыток красного на рифе',
+              subjectPale='Блеклый герой',subjectStrong='Избыток цвета на герое',
+              dark='Тени',bright='Света',flat='Низкий контраст',harsh='Высокий контраст',
+              flicker='Мерцание',ok='Без заметных дефектов',unrated='Оценка недоступна')
+STOPS = dict(ok='Проверка пройдена.',unrated='Не удалось уверенно оценить движение.',
+             locked='Ручные настройки сохранены.',lockedMask='Маску нельзя менять автоматически.',
+             alreadyRefined='Контур уже уточнялся.',refineFailed='Уточнение контура не удалось.',
+             worseMask='Новый контур менее надёжен.',noSubject='Нет подтверждённого контура.',
+             unchanged='Этот вариант уже проверен.',veto='Правка не прошла проверку.',
+             noGain='Улучшение не подтверждено.',limit='Выполнены обе попытки.',
+             unsafe='Вернули основу из-за нестабильности в движении.')
 REASONS = dict(exposure='Слишком сильно меняется яркость.', clipping='Теряются светлые или тёмные детали.',
                yellow='Появляется слишком много жёлтого.', water='Вода теряет свой цвет.',
                orange='Оранжевые участки заметно желтеют.',
                violet='Теряется фиолетовый оттенок на мелких деталях.',
                cast='Слишком много синего или окрашиваются светлые детали.',
-               flat='Теряется контраст.', similar='Разница с основой слишком мала.')
+               flat='Теряется контраст.', similar='Разница с основой слишком мала.',
+               mask='Нестабильный контур.',flicker='Заметны скачки яркости.')
 
 # Do not expose exception text, user paths or output from a helper in the page.
 LOCAL_REASONS = {
@@ -37,6 +53,11 @@ LOCAL_REASONS = {
     'Resolve did not reach the expected state': 'Resolve не успел подключиться.',
     'Project is not empty': 'В проекте Resolve уже есть материалы.',
     'Colour disabled': 'В плане выключена коррекция цвета.',
+    'Resolve console input occupied': 'В консоли Resolve есть текст. Сохраните его и очистите строку ввода.',
+    'Мало места для слоёв Resolve': 'Освободите место на диске для слоёв видео и контрольных кадров Resolve.',
+    'Мало места для двух слоёв ProRes': 'Освободите место на диске для двух видеослоёв ProRes.',
+    'Для одной записи поддерживается до 60 непрерывных сцен': 'В исходнике больше 60 сцен. Эта версия обрабатывает до 60 сцен за один проход.',
+    'Нет подходящих ручных масок для этих кадров': 'В выбранной библиотеке нет подходящих ручных масок. Проверьте кадрирование или отключите ручные маски.',
 }
 
 
@@ -64,7 +85,12 @@ def movie_link(info):
 def summary(info, choices):
     """Show the actual route and the decisions, even after a partial Resolve run."""
     description = ''
-    if info.get('mode') == 'whole':
+    if info.get('engine')=='Resolve' and info.get('packagingEngine')=='AquaLens':
+        description = ('Пробы и рендер выполнены в DaVinci Resolve. AquaLens сохранила MP4 '
+                       'и сверила его с выбранными кадрами.')
+        if info.get('mode')=='whole':
+            description += ' Сохранены исходные границы и время показа кадров.'
+    elif info.get('mode') == 'whole':
         description = ('Пробы подготовлены в DaVinci Resolve.' if info.get('proofEngine') == 'Resolve'
                        else ('Пробы подготовлены в AquaLens. '+explanation(info)).strip())
         description += ' AquaLens применила выбранный цвет к исходным кадрам и сохранила запись целиком.'
@@ -76,7 +102,7 @@ def summary(info, choices):
     elif info.get('mixer') == 'local':
         description = (explanation(info) + ' AquaLens сравнил варианты и собрал фильм на этом Mac.').strip()
     counts = ' &nbsp; · &nbsp; '.join(f'{TITLES[k]} × {choices.count(k)}'
-                                      for k in 'ABCE' if k in choices)
+                                      for k in 'ABCEFGH' if k in choices)
     return (f'<p>{description}</p>' if description else '') + f'<p class="brand">{counts}</p>'
 
 STYLE = """
@@ -103,6 +129,8 @@ label:hover {border-color:var(--mint)}
 figure {display:none;order:2;width:100%;margin-top:6px}
 input:checked+label+figure {display:block}
 .pair {display:grid;grid-template-columns:minmax(0,1.95fr) minmax(0,1fr);gap:10px}
+.contours {display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:8px;margin-top:12px}
+.contours img {aspect-ratio:auto}
 img {display:block;width:100%;height:auto;aspect-ratio:16/9;object-fit:contain;background:#040f13;border-radius:7px}
 .detail {display:flex;flex-direction:column;justify-content:center;gap:8px}
 figcaption {font-size:14px;color:var(--quiet);margin-top:10px}
@@ -126,12 +154,77 @@ def original(folder, job, i, frame):
     data = subprocess.check_output(FF+['-ss',f'{frame/FPS:.8f}','-i',path,'-map','0:v:0',
         '-vf','scale=in_color_matrix=bt709:out_range=full,format=rgb24',
         '-frames:v','1','-an','-f','rawvideo','-'], timeout=20)
-    return Image.frombytes('RGB',(1920,1080),data)
+    return Image.frombytes('RGB',tuple(job.get('size',[1920,1080])),data)
 
 
 def clock(frame):
     minutes, seconds = divmod(frame/FPS,60)
     return f'{int(minutes)}:{seconds:04.1f}'.replace('.',',')
+
+
+def contours(folder,job,index):
+    """When the grades look alike, show the mask the critic actually evaluated."""
+    from . import layers
+    clip = job['clips'][index]
+    if not clip.get('refined') or not clip.get('useRefined'):
+        return ''
+    at = clip['control'].index(clip['anchor'])
+    start = max(0,min(at-1,len(clip['control'])-3))
+    points = clip['control'][start:start+3]
+    width,height = job['size']
+    ratio = min(1.,480/max(width,height))
+    size = [max(2,round(n*ratio)) for n in (width,height)]
+    prefix = layers.stem(folder,job,index)
+    original = dict(edge='EdgeTAM',sam21='SAM 2.1').get(clip['subject']['tracker'],'Первый контур')
+    result = [f'<div class="contours"><strong>{original}</strong><strong>Уточнение · SAM 2.1</strong>']
+    try:
+        plates = [layers.alpha(Path(f'{prefix}-{k}.mov'),points,size) for k in ('subject','refined')]
+    except (OSError,ValueError,subprocess.SubprocessError):
+        return ''
+    for pos,masks in enumerate(zip(*plates,strict=True),start):
+        stamp = clock(clip['controlTimes'][pos]*FPS)
+        for mask in masks:
+            result.append(f'<div><img src="{jpeg(Image.fromarray(mask))}" alt="Контур · {stamp}">'
+                          f'<small>{stamp}</small></div>')
+    return ('<details><summary>Сравнить маски до и после уточнения</summary>'
+            + ''.join(result) + '</div></details>')
+
+
+def history(clip,row,chosen,index):
+    parts = []
+    profile = PROFILES.get(clip.get('profile',{}).get('name'))
+    if profile:
+        parts.append(profile)
+    if clip.get('subject'):
+        key = 'refined' if chosen in clip.get('useRefined',[]) else 'subject'
+        subject = clip[key]
+        tracker = dict(edge='EdgeTAM',sam21='SAM 2.1',manual='ручная маска').get(subject['tracker'],'')
+        detector = dict(box='Рамка героя',previous='Уточнение контура').get(subject['detector'],subject['detector'])
+        state = 'слой в фильме' if chosen in clip.get('passes',{}) else 'только в пробах'
+        if subject.get('instances',1)>1:
+            state += f" · Объектов в группе {int(subject['instances'])}"
+        parts.append(f'{escape(detector)} → {tracker} · {state}')
+    elif clip.get('maskStatus'):
+        parts.append({'disabled':'SAM выключен.', 'unavailable':'SAM недоступен.'}.get(
+            clip['maskStatus'],'SAM не подтвердил контур.'))
+    for pos,item in enumerate(row.get('history',[])):
+        vote = item.get('assessment',{})
+        label = ISSUES.get(item['issue'],'')
+        if pos and item['accepted'] and vote.get('issue')=='ok':
+            label += ', проверка пройдена'
+        if vote.get('issue') in ISSUES and vote['issue'] not in ('ok',item['issue']):
+            label += ' · Qwen отмечает '+ISSUES[vote['issue']].lower()
+        at = clock(vote['time']*FPS) if 'time' in vote else ''
+        status = (' · принято' if item['accepted'] else ' · отклонено') if pos else ''
+        note = escape(str(vote.get('note',''))[:400])
+        version = item['version']
+        if version not in TITLES or version=='raw':
+            raise ValueError('Unknown control version')
+        url = f'Resolve/control/{version}-{index+1:03}.mp4'
+        parts.append(f'<a href="{url}">Проба {version}</a> {at} · {label}{status}. {note}')
+    if row.get('stop') in STOPS:
+        parts.append(STOPS[row['stop']])
+    return '<p>'+'<br>'.join(parts)+'</p>' if parts else ''
 
 
 def section(folder, job, info, verdict, i, offset):
@@ -154,6 +247,12 @@ def section(folder, job, info, verdict, i, offset):
     source = escape(info['sources'][cut['source']])
     panels = []
     for k,name in TITLES.items():
+        if k!='raw' and not (folder/'proof'/f'{k}-{i}-{pos}.png').is_file():
+            continue
+        if k in ('F','G','H') and k not in clip.get('passes',{}):
+            continue
+        if job.get('studio') and k not in ('raw','A',chosen) and k not in row.get('metrics',{}) and k not in ('G','H'):
+            continue
         if k in ('B','C') and not clip['mix']:
             continue
         if k == 'raw':
@@ -165,7 +264,7 @@ def section(folder, job, info, verdict, i, offset):
             caption = ('В фильме' if k == chosen else REASONS.get(reason,'Вариант для сравнения.'))
         crop = ''
         if rect:
-            crop = (f'<div class="detail"><img alt="Деталь крупнее" src="{jpeg(image.crop(rect))}">'
+            crop = (f'<div class="detail"><img alt="Деталь крупнее" src="{jpeg(detail_crop(image,rect))}">'
                     '<small>Увеличенный участок того же кадра</small></div>')
         mark = ' checked' if k == chosen else ''
         key = f's{i}-{k}'
@@ -176,7 +275,8 @@ def section(folder, job, info, verdict, i, offset):
                       f'<figcaption>{caption}</figcaption></figure>')
     note = escape(str(row.get('note',''))[:600])
     if row.get('reviewed'):
-        note = f'<details><summary>Комментарий локальной модели</summary><p>{note}</p></details>'
+        label = 'Первое сравнение по кадрам' if row.get('history') else 'Комментарий локальной модели'
+        note = f'<details><summary>{label}</summary><p>{note}</p></details>'
     else:
         note = f'<p>{note}</p>'
     reasons = [f'{TITLES[key]} · {REASONS[reason]}' for key,reason in row.get('veto',{}).items()
@@ -187,7 +287,8 @@ def section(folder, job, info, verdict, i, offset):
             f'<a href="{movie_link(info)}#t={offset/FPS:.3f}">Смотреть с {clock(offset)} ↗</a></div>'
             f'<small>{source} · Кадр в исходнике {clock(round(cut["start"]*FPS)+at)}'
             f' · В фильме {clock(offset+at)}{zoom}</small>'
-            f'<div class="options">{"".join(panels)}</div>{exclusions}{note}</section>')
+            f'<div class="options">{"".join(panels)}</div>{exclusions}{note}{history(clip,row,chosen,i)}'
+            f'{contours(folder,job,i)}</section>')
 
 
 def write(folder, job, info, verdict, directory):

@@ -119,7 +119,7 @@ def compare(folder, job, info, launch):
 
 def verify(folder, job, choices, movie):
     """Compare the selected proofs with decoded frames by timestamp, including VFR."""
-    points = [(t,k,i,j) for i,(row,k) in enumerate(zip(job['clips'], choices, strict=True))
+    points = [(t,k,i,j,False) for i,(row,k) in enumerate(zip(job['clips'], choices, strict=True))
               for j,t in enumerate(row['times'])]
     tests = '+'.join(f'lt(abs(t-{t:.8f}),0.002)' for t,*_ in points)
     w,h = review.SIZE

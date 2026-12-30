@@ -22,6 +22,8 @@ def zones_for(shot, options):
     hints["accent"] = shot.get("accent", "neutral")
     if shot.get("actors"):
         hints["actors"] = shot["actors"]
+    if shot.get("subject") or shot.get("title"):
+        hints["subject"] = shot.get("subject") or shot["title"]
     for name in ("habitat", "layers"):
         if shot.get(name):
             hints[name] = shot[name]
@@ -38,6 +40,8 @@ def zones_for(shot, options):
 
 def export_grade(shot, options):
     grade = dict(shot['grade'])
+    if shot.get('colorLocked') is True:
+        grade['colorLocked'] = True
     grade.pop("reefLook", None)
     grade.pop("reefPower", None)
     grade.pop("faunaPower", None)

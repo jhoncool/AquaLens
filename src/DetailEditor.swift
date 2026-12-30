@@ -320,10 +320,11 @@ struct DetailEditor: View {
     return value.scenes[i]
   }
 
-  private func editSubject(_ edit: (inout WholeScene) -> Void) {
+  private func editSubject(lock: Bool = true, _ edit: (inout WholeScene) -> Void) {
     var value = selection
     guard let i = value.index(at: time) else { return }
     edit(&value.scenes[i])
+    if lock { value.scenes[i].colorLocked = true }
     selection = value
     mode = 2
   }
@@ -661,6 +662,9 @@ struct DetailEditor: View {
       if marking {
         Text("Протяни рамку вокруг одной черепахи вместе с ластами.").foregroundStyle(.secondary)
       } else if let shot = subject {
+        Toggle("Закрепить цвет сцены", isOn: Binding(get: { shot.colorLocked == true },
+          set: { locked in editSubject(lock: false) { $0.colorLocked = locked } }))
+          .help("Сохранить выбранную обработку в Resolve без подбора другой палитры.")
         HStack {
           Text(String(format: "%.2f–%.2f с  ·  %@", shot.start, shot.end, shot.title))
             .font(.callout).foregroundStyle(.secondary).lineLimit(1)
@@ -731,8 +735,9 @@ struct DetailEditor: View {
       Spacer(minLength: 0)
       Toggle("Искать героев при экспорте", isOn: $s.wholeAnalysis).disabled(!s.wholeZones)
       Toggle("Сравнить пробы цвета", isOn: $s.wholeReview)
-        .help("Проверить варианты в DaVinci Resolve. Без подключения пробы подготовит AquaLens.")
-      Toggle("Разрешить запуск Resolve", isOn: $s.launchResolve).disabled(!s.wholeReview)
+        .help("Агент сравнит варианты в Resolve и проверит движение. При выключении сохранится выбранный цвет.")
+      Toggle("Разрешить запуск Resolve", isOn: $s.launchResolve)
+        .help("Для экспорта цвета требуется Resolve. При выключении используется только готовое подключение.")
     }.disabled(preview.busy)
   }
 

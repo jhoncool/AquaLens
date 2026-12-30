@@ -592,9 +592,9 @@ class FallbackTests(unittest.TestCase):
     def test_export_verification_requires_selected_colour_across_cuts_before_fade(self):
         row = dict(frames=60,samples=[10,30,50])
         job = dict(clips=[row,row],fade=20)
-        def picture(_,key,index,n):
+        def picture(_,key,index,n,*,motion=False):
             self.assertEqual(key,('A','C')[index])
-            return Image.new('RGB',review.SIZE,(50+index*120,n*40,100))
+            return Image.new('RGB',review.SIZE,(50+index*120,n*40,190 if motion else 100))
         frames = np.stack([np.asarray(picture(None,k,i,n)) for i,k in enumerate('AC')
                            for n in range(3-i)])
         with patch.object(review,'proof',side_effect=picture), \
@@ -604,6 +604,19 @@ class FallbackTests(unittest.TestCase):
             self.assertEqual((good['samples'],good['maxFrameMeanRGB8']),(5,0.))
             self.assertIn("eq(n,90)",str(proc.call_args.args[0]))
             self.assertNotIn("eq(n,110)",str(proc.call_args.args[0]))
+            # A problem between the stills is visible only in the control movie.
+            # Ignore duplicates, pinned shots and frames inside the fade.
+            checks = dict(studio=True,fade=20,clips=[dict(row,keepBase=True),
+                                                     dict(row,control=[10,17,50])])
+            motion = np.asarray(picture(None,'C',1,1,motion=True))
+            seq = np.insert(frames,4,motion,axis=0)
+            proc.return_value = seq.tobytes()
+            self.assertEqual(review.verify_export(self.folder,checks,['A','C'],self.out)['samples'],6)
+            self.assertIn("eq(n,77)",str(proc.call_args.args[0]))
+            seq[4] = frames[3]
+            proc.return_value = seq.tobytes()
+            with self.assertRaisesRegex(ValueError,'плане 2'):
+                review.verify_export(self.folder,checks,['A','C'],self.out)
             # Right length, but one frame from the wrong shot.
             frames[3] = frames[0]
             proc.return_value = frames.tobytes()

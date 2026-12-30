@@ -5,10 +5,16 @@ from pathlib import Path
 import re
 
 from resolve_pilot.lua_snippets.library import lua_string
+import transport
 from transport import execute
 
 VERSIONS = {'A': 'AquaLens', 'B': 'Fusion', 'C': 'Warm details',
-            'D': 'Auto edit', 'E': 'White balance and contrast'}
+            'D': 'Auto edit', 'E': 'White balance and contrast',
+            'F': 'Water reef and subject', 'G': 'Revision 1', 'H': 'Revision 2'}
+
+
+def active(row, version):
+    return version not in ('G','H') or version in row.get('passes',{})
 
 
 def job(folder, version):
@@ -16,12 +22,28 @@ def job(folder, version):
     if not (version in VERSIONS and re.fullmatch('[0-9a-f]{10}', spec['run'])
             and 1 <= len(spec['clips']) <= 60):
         raise ValueError('Unknown timeline')
+    width, height = spec.get('size', [1920,1080])
+    if not all(type(x) is int and 2 <= x <= 8192 and x%2 == 0 for x in (width,height)):
+        raise ValueError('Invalid resolution')
+    whole = spec.get('whole') is True
     total = 0
     for i, row in enumerate(spec['clips'], 1):
         n, mix = row['frames'], row['mix']
-        if not (type(n) is int and 1 <= n <= 450 and 1 <= len(row['samples']) <= 3
+        if not (type(n) is int and 1 <= n <= (2_000_000 if whole else 450) and 1 <= len(row['samples']) <= 7
                 and all(type(k) is int and 0 <= k < n for k in row['samples'])):
             raise ValueError('Invalid clip')
+        points = row.get('control',[])
+        threshold = row.get('profile',{}).get('threshold',-.025)
+        if type(threshold) not in (int,float) or not -.15<=threshold<=.065:
+            raise ValueError('Invalid water key')
+        if (not isinstance(points,list) or len(points)>12
+                or any(type(k) is not int or not 0<=k<n for k in points)
+                or points != sorted(set(points))):
+            raise ValueError('Invalid control frames')
+        for key, powers in row.get('passes',{}).items():
+            if key not in ('F','G','H') or not (isinstance(powers,list) and len(powers)==5
+                    and all(type(v) in (int,float) and -1 <= v <= 1 for v in powers)):
+                raise ValueError('Invalid layer strength')
         if mix is not None and not (len(mix) == 3 and all(
                 type(x) in (float, int) and math.isfinite(x) and lo <= x <= hi
                 for x, (lo, hi) in zip(mix, ((-.1,.1),(0,.2),(1.,1.4))))):
@@ -31,21 +53,24 @@ def job(folder, version):
                 type(x) in (float, int) and math.isfinite(x) and lo <= x <= hi
                 for x, (lo, hi) in zip(cdl, [(0.9,1.25)]*3 + [(-.14,0.), (1.,1.08)]))):
             raise ValueError('Invalid colour correction')
-        for layer in ('base', 'raw'):
+        for layer in ('base', 'raw', 'subject', 'refined'):
+            if layer in ('subject','refined') and not row.get(layer):
+                continue
             path = folder/'media'/f"{spec['run']}-{i:03}-{layer}.mov"
             if not path.is_file() or path.resolve().parent != folder/'media':
                 raise ValueError('Missing media')
         total += n
-    if total > 5400:
+    if total > (2_000_000 if whole else 5400):
         raise ValueError('Film too long')
     return spec
 
 
 def prelude(folder, spec, version):
     name = spec['run']+' - '+VERSIONS[version]
-    total = sum(c['frames'] for c in spec['clips'])
+    total = sum(c['frames'] for c in spec['clips'] if active(c,version))
+    width,height = spec.get('size',[1920,1080])
     return ('local dir='+lua_string(str(folder)+'/')+'\nlocal run='+lua_string(spec['run'])+
-            '\nlocal name='+lua_string(name)+'\nlocal total='+str(total)+"""
+            '\nlocal name='+lua_string(name)+f'\nlocal width,height={width},{height}\nlocal total='+str(total)+"""
 local function lookup()
     for i=1,p:GetTimelineCount() do
         local t=p:GetTimelineByIndex(i)
@@ -70,27 +95,47 @@ def assemble(folder, version):
     choices = [version]*len(clips)
     if version == 'D':
         choices = json.loads((folder/'choices.json').read_text())['choices']
-    if len(choices) != len(clips) or any(k not in ('A', 'B', 'C', 'E') for k in choices):
+    if len(choices) != len(clips) or any(k not in ('A', 'B', 'C', 'E','F','G','H') for k in choices):
         raise ValueError('Invalid selection')
     rows = []
-    for row, key in zip(clips, choices):
+    for i,(row, key) in enumerate(zip(clips, choices),1):
+        if not active(row,version):
+            continue
+        powers = row.get('passes',{}).get(key)
+        if version=='D' and ((key in ('F','G','H') and not powers)
+                            or (row.get('keepBase') and key!='A')):
+            raise ValueError('No approved correction for this shot')
+        if key=='F' and not powers:
+            key = 'A'
+        matte = 'refined' if key in row.get('useRefined',[]) else 'subject'
+        if not powers or not row.get(matte):
+            matte = ''
         mix = row['mix']
         if not mix and key in ('B','C'):
             key = 'A'
-        rows.append('{%d,"%s",%.5f,%.5f,%.5f,%.5f,%.5f,%.5f,%.5f,%.5f}' %
-                    (row['frames'],key,*(mix or [0,0,1]),*row['cdl']))
+        threshold = row.get('profile',{}).get('threshold',-.025)
+        rows.append(('{%d,"%s",'+','.join(['%.5f']*8)+',%d,"%s",'+','.join(['%.5f']*6)+'}') %
+                    (row['frames'],key,*(mix or [0,0,1]),*row['cdl'],i,matte,*(powers or [0]*5),threshold))
+    if not rows:
+        raise ValueError('Empty correction')
     script = '\n'.join(Path(__file__).with_name(file).read_text()
                        for file in ('mixer.lua','assemble.lua'))
     return execute(prelude(folder,spec,version)+'local cuts={'+','.join(rows)+'}\n'+script, 280)
 
 
-def proofs(folder, version):
+def proofs(folder, version, *, motion=False):
     spec = job(folder, version)
     offset = 0
     requests = []
     for i, row in enumerate(spec['clips']):
-        for j, shot in enumerate(row['samples']):
-            path = folder/'proof'/f'{version}-{i}-{j}.png'
+        if not active(row,version):
+            continue
+        points = row['samples']
+        if motion:
+            points = row['control'] if row.get('checking')==version else []
+        for j, shot in enumerate(points):
+            prefix = 'motion-' if motion else ''
+            path = folder/'proof'/f'{prefix}{version}-{i}-{j}.png'
             if not path.exists():
                 requests.append('{%d,%s}' % (offset+shot, lua_string(path.name)))
         offset += row['frames']
@@ -119,7 +164,7 @@ local t=selectTimeline()
 p:SetCurrentRenderMode(1)
 assert(p:SetCurrentRenderFormatAndCodec("mov","ProRes422LT"),"codec")
 local ok=p:SetRenderSettings({SelectAllFrames=true,TargetDir=dir,CustomName=key,
-        ExportVideo=true,ExportAudio=true,FormatWidth=1920,FormatHeight=1080,
+        ExportVideo=true,ExportAudio=true,FormatWidth=width,FormatHeight=height,
         FrameRate=30,AudioCodec="lpcm",AudioSampleRate=48000})
 assert(ok,"render settings")
 local id=assert(p:AddRenderJob(),"render job")
@@ -146,3 +191,22 @@ def save(folder):
     return execute('assert(not p:IsRenderingInProgress());assert(pm:SaveProject());'
                    'return {saved=pm:ExportProject(p:GetName(),'+lua_string(str(target))+
                    ',true),project=p:GetName(),timelines=p:GetTimelineCount()}')
+
+
+def release(folder):
+    spec = job(folder,'D')
+    project = transport.state()
+    pid = transport.console._resolve_pid()
+    if not pid or not project.get('id') or not transport.ready():
+        raise RuntimeError('Cannot release active editor')
+    result = execute(prelude(folder,spec,'D')+"""
+assert(not p:IsRenderingInProgress(),"busy")
+local t=assert(lookup(),"missing timeline")
+assert(p:GetCurrentTimeline():GetName()==name,"changed timeline")
+assert(pm:SaveProject(),"save")
+return {saved=true,id=p:GetUniqueId(),idle=not p:IsRenderingInProgress()}
+""")
+    if (result.get('id')!=project['id'] or not result.get('saved') or not result.get('idle')
+            or pid!=transport.console._resolve_pid() or not transport.ready()):
+        raise RuntimeError('Workspace changed')
+    return dict(pid=pid)

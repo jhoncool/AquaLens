@@ -138,6 +138,65 @@ class TimelineTests(unittest.TestCase):
                         timeline.proofs(self.work,'A')
             run.assert_not_called()
 
+    def test_partial_refinement_keeps_original_source_numbers(self):
+        for layer in ('raw','base','subject','refined'):
+            (self.work/'media'/f'0123456789-002-{layer}.mov').touch()
+        change = dict(self.clip,passes={'G':[.4,.25,.15,-.22,0]},subject={'tracker':'edge'},
+                      refined={'tracker':'sam21'},useRefined=['G'],checking='G',control=[1,5,8])
+        job = dict(run='0123456789',size=[3840,2160],whole=True,clips=[self.clip,change])
+        (self.work/'job.json').write_text(json.dumps(job))
+        with patch.object(timeline,'execute',return_value={'count':3}) as run:
+            timeline.assemble(self.work,'G')
+            code = run.call_args.args[0]
+            self.assertIn('local total=90',code)
+            self.assertIn('local width,height=3840,2160',code)
+            self.assertIn(',2,"refined",',code)
+            timeline.proofs(self.work,'G',motion=True)
+            code = run.call_args.args[0]
+            self.assertIn('{1,"motion-G-1-0.png"}',code)
+            self.assertNotIn('motion-G-0-',code)
+
+    def test_reject_unsafe_or_missing_pass_before_lua(self):
+        for key,value in [('passes',{'F':[.2,True,.3,0,0]}),('profile',{'threshold':-.51}),
+                          ('control',[0,0,99]),('control',[True]),('passes',{'F':[0,0,0,1.1,0]})]:
+            self.clip[key]=value
+            self.write()
+            with patch.object(timeline,'execute') as run,self.assertRaises(ValueError):
+                timeline.assemble(self.work,'F')
+            run.assert_not_called()
+            self.clip.pop(key)
+        self.write()
+        (self.work/'choices.json').write_text('{"choices":["H"]}')
+        with patch.object(timeline,'execute') as run,self.assertRaises(ValueError):
+            timeline.assemble(self.work,'D')
+        run.assert_not_called()
+
+    def test_release_needs_saved_idle_project_and_unchanged_process(self):
+        status = dict(id='mine',saved=True,idle=True)
+        with patch.object(transport,'state',return_value={'id':'mine'}), \
+                patch.object(transport,'ready',return_value=True) as ready, \
+                patch.object(transport.console,'_resolve_pid',return_value=57) as pid, \
+                patch.object(timeline,'execute',return_value=status) as run:
+            self.assertEqual(timeline.release(self.work),dict(pid=57))
+            code = run.call_args.args[0]
+            self.assertIn('p:GetCurrentTimeline():GetName()==name',code)
+            self.assertIn('assert(pm:SaveProject()',code)
+            self.assertIn('p:IsRenderingInProgress()',code)
+            for bad in [dict(status,id='other'),dict(status,idle=False),dict(status,saved=False)]:
+                run.return_value=bad
+                with self.assertRaises(RuntimeError):
+                    timeline.release(self.work)
+            run.return_value=status
+            pid.side_effect=[57,68]
+            with self.assertRaises(RuntimeError):
+                timeline.release(self.work)
+            pid.side_effect=None
+            ready.return_value=False
+            run.reset_mock()
+            with self.assertRaises(RuntimeError):
+                timeline.release(self.work)
+            run.assert_not_called()
+
     def test_render_is_not_resubmitted(self):
         with patch.object(timeline,'execute',return_value=dict(started=True,id='render-1')) as run:
             timeline.render(self.work,'D')

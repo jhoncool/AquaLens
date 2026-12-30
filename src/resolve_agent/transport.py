@@ -181,6 +181,9 @@ def connect(start=False):
         if not console._quiet._console():
             if not console._quiet.open_window():
                 raise RuntimeError('No console')
+        handle = console._quiet._console()
+        if handle and handle[1].get('AXValue'):
+            raise RuntimeError('Resolve console input occupied')
     finally:
         if console.is_resolve(console._frontmost()):
             console._activate(prior)

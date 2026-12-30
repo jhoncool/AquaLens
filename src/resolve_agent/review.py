@@ -19,11 +19,19 @@ SIZE = (384, 216)
 LUMA = np.array([.2126, .7152, .0722], dtype=np.float32)
 
 
-def proof(folder, key, shot, frame):
-    with Image.open(folder/'proof'/f'{key}-{shot}-{frame}.png') as image:
-        if image.size != (1920, 1080):
+def proof(folder, key, shot, frame, *, motion=False):
+    prefix = 'motion-' if motion else ''
+    with Image.open(folder/'proof'/f'{prefix}{key}-{shot}-{frame}.png') as image:
+        path = folder/'job.json'
+        size = json.loads(path.read_text()).get('size',[1920,1080]) if path.exists() else [1920,1080]
+        if list(image.size) != size:
             raise ValueError("Неожиданный размер пробы")
         return image.convert('RGB')
+
+
+def detail_crop(image, rect):
+    # The analysis grid is always 384×216, with detail coordinates at 5×.
+    return image.crop(tuple(round(x*n/d) for x,n,d in zip(rect,image.size*2,(1920,1080)*2)))
 
 
 def small(image):
@@ -151,6 +159,11 @@ def focus(samples):
 def compare(folder, index, row, versions):
     if row.get("keepBase"):
         versions = "A"
+    elif 'F' in versions:
+        if 'F' not in row.get('passes',{}):
+            versions = versions.replace('F','')
+        elif row.get('subject') or row.get('hint'):
+            versions = 'AF'
     samples = {k: np.stack([small(proof(folder,k,index,j)) for j in range(len(row['samples']))])
                for k in versions}
     metrics = {k:measurements(samples['A'],v) for k,v in samples.items() if k != 'A'}
@@ -170,14 +183,14 @@ def compare(folder, index, row, versions):
     pos,rect = warm_focus(samples['A']) or anchor or focus(samples)
     result['detail'] = [pos,*rect]
     if len(keys) == 1:
-        result['note'] = ('Сохранена выбранная в сцене обработка черепахи.' if row.get('keepBase')
+        result['note'] = (row.get('lockNote','Сохранена выбранная в сцене обработка черепахи.') if row.get('keepBase')
                           else 'По контрольным пробам оставлена основа.')
         return outline, None, result
     label = f'{index+1}    ' + '  |  '.join(order)
     rows = [(f'{label}     frame {number}',[proof(folder,k,index,j) for k in order])
             for j,number in enumerate(row['samples'])]
     rows.append((f'{label}     detail {row["samples"][pos]}',
-                 [rows[pos][1][i].crop(rect) for i in range(len(keys))]))
+                 [detail_crop(rows[pos][1][i],rect) for i in range(len(keys))]))
     sheet = next(rowsheets(rows,width=314,height=177))
     return outline, sheet, result
 
@@ -265,10 +278,15 @@ def verify_export(folder, job, choices, movie):
     offset = 0
     for i,(row,key) in enumerate(zip(job['clips'],choices,strict=True)):
         stop = row['frames'] - (job['fade'] if i+1 == len(choices) else 0)
-        points = [(offset+n,key,i,j) for j,n in enumerate(row['samples']) if n < stop]
+        points = [(offset+n,key,i,j,False) for j,n in enumerate(row['samples']) if n < stop]
         if not points:
             raise ValueError(f"Нет пробы до затемнения плана {i+1}")
-        samples.extend(points)
+        # The defect may have appeared only between two stills. Verify the
+        # frames the critic saw as well, once per presentation index.
+        if job.get('studio') and not row.get('keepBase'):
+            points.extend((offset+n,key,i,j,True) for j,n in enumerate(row['control'])
+                          if n < stop and n not in row['samples'])
+        samples.extend(sorted(points))
         offset += row['frames']
     times = [t for t,*_ in samples]
     if not times or times != sorted(set(times)):
@@ -277,7 +295,7 @@ def verify_export(folder, job, choices, movie):
     vf = ("select='"+'+'.join(f'eq(n,{n})' for n in times)+"',"
           f"scale={w}:{h}:flags=area:in_color_matrix=bt709,format=rgb24")
     data = subprocess.check_output(FF+['-xerror','-i',movie,'-map','0:v:0','-vf',vf,
-        '-fps_mode','vfr','-an','-f','rawvideo','-'],timeout=360)
+        '-fps_mode','passthrough','-an','-f','rawvideo','-'],timeout=360)
     frames = np.frombuffer(data,np.uint8).reshape(len(samples),h,w,3)
     return verify_samples(folder, frames, samples)
 
@@ -285,8 +303,8 @@ def verify_export(folder, job, choices, movie):
 def verify_samples(folder, frames, samples):
     """Use the same tolerances for edit frames and full-length source times."""
     errors = []
-    for frame,(_,key,i,j) in zip(frames,samples,strict=True):
-        delta = np.abs(frame/255. - small(proof(folder,key,i,j)))
+    for frame,(_,key,i,j,motion) in zip(frames,samples,strict=True):
+        delta = np.abs(frame/255. - small(proof(folder,key,i,j,motion=motion)))
         if delta.mean() > .043 or np.percentile(delta,95) > .115:
             raise ValueError(f"Кадр {j+1} в готовом плане {i+1} отличается от выбранной пробы")
         errors.append(float(delta.mean()*255))

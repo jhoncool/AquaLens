@@ -21,6 +21,7 @@ struct WholeScene: Codable, Equatable {
   var turtleLook: TurtleLook?
   var grade: Grade?
   var detailMix: DetailMix?
+  var colorLocked: Bool?
   var analyzed: Bool?
 
   var end: Double { start + span }
@@ -49,6 +50,7 @@ struct WholeScene: Codable, Equatable {
     turtleLook = cut.turtleLook
     grade = cut.grade
     detailMix = cut.detailMix
+    colorLocked = cut.colorLocked
   }
 
   init(at time: Double, box: [Double], duration: Double, cuts: [Double]) {
@@ -99,6 +101,7 @@ struct WholeSettings: Encodable {
   let measured: Grade?
   let inspected, analysis, adaptive, zones: Bool
   let review, launchResolve: Bool
+  let studio: FinishingOptions
   let manualMovie: String
   let returnScenes = !AutoEdition.batch
 }
@@ -136,14 +139,16 @@ extension Studio {
     return result
   }
 
-  func wholeSettings(for source: URL, target: URL) -> WholeSettings {
+  func wholeSettings(for source: URL, target: URL, last: Bool = true, preview: Bool = false) -> WholeSettings {
     let selection = scenes(for: source)
     let inspected = selection.inspected == colorLook
     return WholeSettings(tuning: tuning, colonies: colonies(for: source),
       scenes: selection.scenes, measured: inspected ? selection.measured : nil,
       inspected: inspected, analysis: wholeAnalysis, adaptive: wholeAdaptive, zones: wholeZones,
-      review: wholeReview && tuning.amount > 0,
-      launchResolve: launchResolve, manualMovie: target.lastPathComponent)
+      review: tuning.amount > 0,
+      launchResolve: launchResolve && !preview,
+      studio: finishingOptions(compare: wholeReview, last: last, preview: preview),
+      manualMovie: target.lastPathComponent)
   }
 
   func editColor() {
@@ -192,8 +197,8 @@ extension Studio {
     guard let first = reelFiles.first else { return }
     let codec = hevc ? "HEVC" : "H.264"
     let mode = colorLook.isReef ? "\(colorLook.label) · на Mac" : agent.label
-    let note = wholeReview && tuning.amount > 0
-      ? " Пробы цвета и отчёт сохранятся рядом в папке «· AquaLens»." : ""
+    let note = tuning.amount > 0
+      ? " Для экспорта нужен DaVinci Resolve. Пробы и отчёт сохранятся рядом в папке «· AquaLens»." : ""
     if reelFiles.count == 1 {
       let save = NSSavePanel()
       save.title = "Только цвет"
@@ -263,16 +268,22 @@ extension Studio {
     let source: URL
     let target: URL
     let version: SourceVersion
+    let targetVersion: SourceVersion
     init(_ source: URL, _ target: URL) {
       self.source = source
       self.target = target
       version = SourceVersion(source)
+      targetVersion = SourceVersion(target)
     }
   }
 
-  private func runColor(_ jobs: [ColorJob], index: Int, allowReplace: Bool) {
+  private func runColor(_ jobs: [ColorJob], index: Int, allowReplace: Bool, preview: Bool = false) {
     let item = jobs[index]
     let source = item.source
+    guard preview || item.targetVersion == SourceVersion(item.target) else {
+      presentError("Файл назначения изменился. Выбери место для новой копии.")
+      return
+    }
     let asset = AVURLAsset(url: source)
     guard item.version == SourceVersion(source), asset.isPlayable, asset.duration.seconds.isFinite,
       asset.duration.seconds > 0, !asset.tracks(withMediaType: .video).isEmpty
@@ -280,7 +291,8 @@ extension Studio {
       error = "Не удалось прочитать «\(source.lastPathComponent)». Проверь исходный файл."
       return
     }
-    let settings = wholeSettings(for: source, target: item.target)
+    let settings = wholeSettings(for: source, target: item.target, last: index + 1 == jobs.count, preview: preview)
+    retryFinish = nil
     let output: MontageOutput?
     do {
       output = settings.review
@@ -316,9 +328,23 @@ extension Studio {
           if settings.returnScenes { try? FileManager.default.removeItem(at: cache) }
         }
         guard let self, self.finishAgent() else { return }
+        if settings.returnScenes, item.version == SourceVersion(source),
+          let data = try? Data(contentsOf: cache),
+          let analysis = try? JSONDecoder().decode(WholeInspection.self, from: data) {
+          self.colourScenes[source] = SourceScenes(version: item.version, scenes: analysis.scenes,
+            inspected: look, measured: analysis.grade, cuts: analysis.cuts)
+        }
+        if proc.terminationStatus != 0, let output,
+          self.pausedFinish(in: output.directory, retry: { [weak self] draft in
+            self?.runColor(jobs, index: index, allowReplace: allowReplace, preview: draft)
+          }) { return }
         guard proc.terminationStatus == 0, item.version == SourceVersion(source) else {
           self.error =
             "Не удалось обработать «\(source.lastPathComponent)». Проверь видео и доступ к папке. \(troubleshooting)"
+          return
+        }
+        if preview, let output {
+          self.showLocalPreview(output.directory)
           return
         }
         do {
@@ -326,11 +352,6 @@ extension Studio {
             try commitMovie(tmp, item.target)
           } else {
             try FileManager.default.moveItem(at: tmp, to: item.target)
-          }
-          if settings.returnScenes, let data = try? Data(contentsOf: cache),
-            let analysis = try? JSONDecoder().decode(WholeInspection.self, from: data) {
-            self.colourScenes[source] = SourceScenes(version: item.version, scenes: analysis.scenes,
-              inspected: look, measured: analysis.grade, cuts: analysis.cuts)
           }
           if let output {
             self.readMontageResult(in: output.directory)

@@ -277,6 +277,7 @@ struct CutPreview: View {
         cast[video.selectedActor].choosePalette(value)
         s.proposal?.shots[index].actors = cast
         s.proposal?.shots[index].accent = cast[0].accent
+        s.proposal?.shots[index].colorLocked = true
       })
   }
   private var actorPower: Binding<Double> {
@@ -287,6 +288,7 @@ struct CutPreview: View {
       set: { value in
         guard actors.indices.contains(video.selectedActor) else { return }
         s.proposal?.shots[index].actors?[video.selectedActor].strength = value
+        s.proposal?.shots[index].colorLocked = true
       })
   }
   private var turtleLook: Binding<TurtleLook?> {
@@ -310,6 +312,7 @@ struct CutPreview: View {
       set: { color in
         guard s.proposal?.shots.indices.contains(index) == true else { return }
         s.proposal?.shots[index].accent = color
+        s.proposal?.shots[index].colorLocked = true
       })
   }
   private func refresh() {
@@ -382,6 +385,9 @@ struct CutPreview: View {
       if cut.grade.amount > 0 {
         HStack(spacing: 18) {
           Toggle("Зоны", isOn: $s.reel.zones)
+          Toggle("Закрепить цвет", isOn: Binding(get: { current.colorLocked == true },
+            set: { s.proposal?.shots[index].colorLocked = $0 }))
+            .help("При экспорте Resolve сохранит выбранную коррекцию этой сцены без автоподбора.")
           if !cut.box.isEmpty {
             power("Герой / стая", $s.reel.subjectPower, aqua)
           }

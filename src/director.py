@@ -375,6 +375,7 @@ if __name__ == "__main__":
         from resolve_agent.finish import automatic
         queue = planned_shots(data["inputs"], data["options"], data["proposal"])
         automatic(data["inputs"], data["options"], queue, sys.argv[2], sys.argv[3],
-                  launch=sys.argv[1] == "auto", manual_movie=data.get("manualMovie"))
+                  launch=sys.argv[1] == "auto", manual_movie=data.get("manualMovie"),
+                  studio=data.get("studio",{}))
     else:
         raise ValueError("Неизвестная команда")

@@ -134,6 +134,14 @@ def correct(source, duration, out, trim, codec, look="reefVivid", settings=None)
     settings = settings or {}
     inspection = {}
     grade, cuts, enabled = prepare(source,duration,trim,look,settings,inspection)
+    # Retain the same scene decisions for a retry or an explicit local preview
+    # even when Resolve is unavailable. This cache is read once by the editor.
+    if inspection and settings.get('returnScenes'):
+        try:
+            with Path(str(out)+'.scenes').open('x') as f:
+                json.dump(inspection,f,allow_nan=False)
+        except (OSError,ValueError,TypeError):
+            pass
     # Never replace the named output during a retry. Only publish a completed
     # render after the comparison and the audio remux have both succeeded.
     with tempfile.TemporaryDirectory(prefix=".aqualens-color-", dir=out.parent) as folder:
@@ -156,7 +164,13 @@ def correct(source, duration, out, trim, codec, look="reefVivid", settings=None)
                         return movie
                 raise ValueError("Не удалось сохранить дорожки исходной записи")
 
-        if enabled and settings.get('review'):
+        if enabled and 'studio' in settings:
+            from resolve_agent import studio
+            launch = settings.get('launchResolve') is True
+            info = dict(launchAllowed=launch,manualMovie=settings.get('manualMovie'))
+            studio.run(out,trim,codec,launch,settings,settings['studio'],info,
+                       whole=(source,duration,grade,cuts))
+        elif enabled and settings.get('review'):
             from resolve_agent.full import finish_recording
             finish_recording(source,duration,trim,grade,cuts,settings,out.parent,render)
         else:
@@ -165,15 +179,8 @@ def correct(source, duration, out, trim, codec, look="reefVivid", settings=None)
                 with (out.parent/'result.json').open('x') as f:
                     json.dump(dict(engine='AquaLens',mode='whole',proofEngine='none',
                                    explanation='Базовый цвет оставлен без изменений.'),f,ensure_ascii=False)
-        movie.rename(out)
-    if inspection and settings.get('returnScenes'):
-        # Read and removed by the editor after a successful export. Never use
-        # a model-provided path, and never fail a good export for this cache.
-        try:
-            with Path(str(out)+'.scenes').open('x') as f:
-                json.dump(inspection,f,allow_nan=False)
-        except (OSError,ValueError,TypeError):
-            pass
+        if not (enabled and 'studio' in settings):
+            movie.rename(out)
 
 
 if __name__ == "__main__":

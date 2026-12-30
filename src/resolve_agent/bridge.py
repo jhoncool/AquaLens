@@ -49,6 +49,13 @@ def serve():
 
     @server.tool()
     @checked
+    def controls(version: str) -> dict:
+        """Sample motion only for the clips being evaluated on this pass."""
+        from timeline import proofs as export
+        return export(Path.cwd(), version, motion=True)
+
+    @server.tool()
+    @checked
     def render(version: str) -> dict:
         """Start one named job, without touching unrelated jobs."""
         from timeline import render as start
@@ -67,6 +74,13 @@ def serve():
         """Save the generated project on this Mac."""
         from timeline import save
         return save(Path.cwd())
+
+    @server.tool()
+    @checked
+    def release() -> dict:
+        """Save our completed timeline and return only the matching idle editor process."""
+        from timeline import release
+        return release(Path.cwd())
 
     server.run()
 

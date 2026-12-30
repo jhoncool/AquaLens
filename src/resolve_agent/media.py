@@ -57,10 +57,14 @@ def balance(rgb):
     return [round(float(v), 5) for v in (*np.minimum(1.24,gain*slope), -toe*slope, saturation)]
 
 
-def calibration(clip, estimate=mixer):
+def calibration(clip, estimate=mixer, *, frames=None):
+    if frames:
+        select = "select='"+'+'.join(f'eq(n,{n})' for n in frames)+"'"
+    else:
+        select = 'fps=3'
     data = sp.check_output(FF + ["-i", clip, "-an", "-vf",
-        "fps=3,scale=320:180:flags=area", "-pix_fmt", "rgb24", "-f", "rawvideo", "-"],
-        timeout=90)
+        select+",scale=320:180:flags=area", "-fps_mode","passthrough","-pix_fmt", "rgb24", "-f", "rawvideo", "-"],
+        timeout=240)
     samples = np.frombuffer(data, np.uint8).reshape(-1, 180, 320, 3)
     if not len(samples):
         raise ValueError("Пустой фрагмент")

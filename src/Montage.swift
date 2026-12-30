@@ -43,12 +43,24 @@ private struct MontageResult: Decodable {
   let report: Bool?
   let explanation: String?
   let fallback: String?
+  let resolveClosed: Bool?
+  let maskLibrary: Int?
+  let proofEngine: String?
+  let maskLibraryError: Bool?
+  let needsReview: Int?
 
   var status: String {
     if engine == "Resolve" {
       guard let choices, !choices.isEmpty else { return "Экспорт в DaVinci Resolve" }
       let base = choices.filter { $0 == "A" }.count
-      return "Экспорт в DaVinci Resolve · Сцен с цветом AquaLens — \(base), с обработкой Resolve — \(choices.count - base)"
+      if proofEngine == nil {
+        return "Экспорт в DaVinci Resolve · Сцен с цветом AquaLens — \(base), с обработкой Resolve — \(choices.count - base)"
+      }
+      var note = "Пробы и рендер в DaVinci Resolve · MP4 в AquaLens · Основа \(base), с коррекцией Resolve \(choices.count - base)"
+      if let needsReview, needsReview > 0 { note += " · Проверить сцен \(needsReview)" }
+      if resolveClosed == false { note += " · Resolve остался открыт" }
+      if maskLibraryError == true { note += " · Маски для sam-ui не сохранены" }
+      return note
     }
     guard engine == "AquaLens" else { return "Нет данных о способе экспорта" }
     return ["Экспорт в AquaLens", explanation].compactMap { $0 }.joined(separator: " · ")
@@ -111,6 +123,7 @@ struct ReelProposal: Codable {
     let photo: Bool
     var grade: Grade
     var detailMix: DetailMix? = nil
+    var colorLocked: Bool? = nil
     var turtleLook: TurtleLook? = nil
     var actors: [Actor]? = nil
     var habitat: String? = nil
@@ -466,6 +479,7 @@ struct MontageSheet: View {
       }.controlSize(.large)
     }.padding(21).frame(width: 762).background(Color(red: 0.07, green: 0.10, blue: 0.14))
       .tint(aqua).preferredColorScheme(.dark)
+      .modifier(StudioAlert(s: s, inMontage: true))
       .sheet(isPresented: $s.showReport) {
         if let plan = s.proposal, let review = plan.review {
           ReportSheet(plan: plan, report: review)
@@ -514,8 +528,8 @@ extension Studio {
     let plan = proposal == nil
       ? "\(agent.label). Агент выберет лучшие моменты." : "Сцены и их порядок взяты из готового плана."
     let finish = proposal != nil && !reel.grade ? "Цвет выключен."
-      : (launchResolve ? "AquaLens попробует подключить DaVinci Resolve и сравнит цвет по сценам."
-                       : "AquaLens сравнит цвет по сценам без запуска Resolve.")
+      : (launchResolve ? "Для цвета AquaLens подключится к DaVinci Resolve и закроет его после экспорта."
+                       : "Для цвета понадобится готовое фоновое подключение к DaVinci Resolve.")
     save.message = "\(plan) \(finish) Рядом с фильмом появится папка с планом и материалами монтажа."
     save.prompt = proposal == nil ? "Начать монтаж" : "Сохранить фильм"
     return save.runModal() == .OK ? save.url : nil
@@ -566,6 +580,7 @@ extension Studio {
   func readMontageResult(in directory: URL) {
     let result = directory.appendingPathComponent("result.json")
     colorReport = nil
+    lastMasks = nil
     guard let data = try? Data(contentsOf: result),
       let summary = try? JSONDecoder().decode(MontageResult.self, from: data)
     else {
@@ -573,6 +588,7 @@ extension Studio {
       return
     }
     finishStatus = summary.status
+    if (summary.maskLibrary ?? 0) > 0 { lastMasks = directory.appendingPathComponent("Masks") }
     if summary.fallback == "Accessibility permission unavailable" { needsResolveAccess = true }
     let report = directory.appendingPathComponent("AquaLens-Color.html")
     if summary.report == true, FileManager.default.isReadableFile(atPath: report.path) {
@@ -597,13 +613,16 @@ extension Studio {
   // Без адреса назначения завершаем работу на плане для предварительного просмотра.
   // Если адрес выбран заранее, передаём результат пяти этапов сразу в экспорт.
   private func runMontage(
-    preparing: Bool, quick: Bool = false, destination: URL? = nil, automatic: Bool = false
+    preparing: Bool, quick: Bool = false, destination: URL? = nil, automatic: Bool = false,
+    localPreview: Bool = false
   ) {
     guard !analyzing, !reelFiles.isEmpty, validRequest() else { return }
     let files = reelFiles
     let versions = files.map(SourceVersion.init)
+    let targetVersion = destination.map(SourceVersion.init)
     let plan = preparing ? nil : proposal
     guard preparing || (plan != nil && destination != nil) else { return }
+    retryFinish = nil
     var options = reel
     options.codec = hevc ? "hevc" : "h264"
     options.stamp = stamp
@@ -666,6 +685,20 @@ extension Studio {
         defer { try? FileManager.default.removeItem(at: tmp) }
         guard let self, self.finishAgent() else { return }
         guard proc.terminationStatus == 0 else {
+          if let output, let destination, self.pausedFinish(in: output.directory, retry: { [weak self] draft in
+            guard let self else { return }
+            guard files == self.reelFiles, versions == files.map(SourceVersion.init) else {
+              self.presentError("Исходники изменились. Обнови план монтажа.")
+              return
+            }
+            guard draft || targetVersion == SourceVersion(destination) else {
+              self.presentError("Файл назначения изменился. Выбери место для новой копии.")
+              return
+            }
+            // The first automatic attempt already owns the Resolve folder.
+            // A retry uses its own sidecar, keeping the same destination MP4.
+            self.runMontage(preparing: false, destination: destination, localPreview: draft)
+          }) { return }
           let hint =
             preparing ? self.agent.troubleshooting : "Проверь доступ к файлам и место на диске."
           self.presentError("Ошибка на этапе «\(self.stage)». \(hint)")
@@ -694,6 +727,10 @@ extension Studio {
             self.runMontage(preparing: false, destination: destination, automatic: automatic)
           }
         } else if let destination, let output {
+          if localPreview {
+            self.showLocalPreview(output.directory)
+            return
+          }
           do {
             try commitMovie(tmp, destination)
             self.outputs = [destination]
@@ -715,6 +752,8 @@ extension Studio {
       ]
       if let plan {
         request["proposal"] = try JSONSerialization.jsonObject(with: JSONEncoder().encode(plan))
+        request["studio"] = try JSONSerialization.jsonObject(
+          with: JSONEncoder().encode(finishingOptions(preview: localPreview)))
       }
       request["manualMovie"] = output?.manualName
       let data = try JSONSerialization.data(withJSONObject: request)

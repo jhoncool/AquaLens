@@ -3,6 +3,28 @@ import ApplicationServices
 import SwiftUI
 import UniformTypeIdentifiers
 
+// Attach to the active sheet as well as the main window. A parent alert
+// cannot receive input while the montage sheet is presented.
+struct StudioAlert: ViewModifier {
+  @ObservedObject var s: Studio
+  let inMontage: Bool
+
+  func body(content: Content) -> some View {
+    content.alert("AquaLens", isPresented: Binding(
+      get: { s.editingReel == inMontage && s.error != nil },
+      set: { if !$0 { s.error = nil; s.retryFinish = nil } }
+    )) {
+      if let retry = s.retryFinish {
+        Button("Повторить экспорт") { DispatchQueue.main.async { retry(false) } }
+        Button("Локальная проба") { DispatchQueue.main.async { retry(true) } }
+      }
+      Button("OK", role: .cancel) {}
+    } message: {
+      Text(s.error ?? "")
+    }
+  }
+}
+
 // The bundle enables automatic import. A saved document or model reply cannot enable it.
 enum AutoEdition {
   static let name = Bundle.main.object(forInfoDictionaryKey: "CFBundleName") as? String ?? "AquaLens"
@@ -101,6 +123,17 @@ struct ResolveCheck: Decodable {
   let needsAccess: Bool
 }
 
+// Runtime-only permissions and local paths must not travel in a shared cut plan.
+struct FinishingOptions: Encodable {
+  let sam, compare, closeResolve, preview: Bool
+  let library: String?
+}
+
+private struct PausedFinish: Decodable {
+  let message: String
+  let needsAccess: Bool
+}
+
 @MainActor final class Studio: ObservableObject {
   @Published var autoImport = AutoEdition.enabled && (AutoEdition.batch
     || (UserDefaults.standard.object(forKey: "autoImport") as? Bool ?? true)) {
@@ -124,6 +157,51 @@ struct ResolveCheck: Decodable {
   @Published var finishStatus = ""
   @Published var needsResolveAccess = !AXIsProcessTrusted()
   @Published var colorReport: URL?
+  @Published var maskLibrary: URL?
+  @Published var lastMasks: URL?
+  @Published var retryFinish: ((Bool) -> Void)?
+  @Published var useSAM = UserDefaults.standard.object(forKey: "UseSAM") as? Bool ?? true {
+    didSet { UserDefaults.standard.set(useSAM, forKey: "UseSAM") }
+  }
+  func finishingOptions(compare: Bool = true, last: Bool = true, preview: Bool = false) -> FinishingOptions {
+    FinishingOptions(sam: useSAM, compare: compare, closeResolve: last && !preview, preview: preview,
+                     library: maskLibrary?.path)
+  }
+
+  func chooseMasks() {
+    let picker = NSOpenPanel()
+    picker.canChooseDirectories = true
+    picker.canChooseFiles = false
+    picker.prompt = "Выбрать Masks"
+    picker.message = "Выберите папку Masks с index.json и исправленными в sam-ui масками manual.mp4."
+    picker.directoryURL = lastMasks
+    guard picker.runModal() == .OK, let url = picker.url else { return }
+    guard FileManager.default.isReadableFile(atPath: url.appendingPathComponent("index.json").path)
+    else { presentError("В выбранной папке нет списка масок AquaLens."); return }
+    maskLibrary = url
+  }
+
+  func pausedFinish(in directory: URL, retry: @escaping (Bool) -> Void) -> Bool {
+    guard let data = try? Data(contentsOf: directory.appendingPathComponent("paused.json")),
+      let paused = try? JSONDecoder().decode(PausedFinish.self, from: data)
+    else { return false }
+    if paused.needsAccess { needsResolveAccess = true }
+    retryFinish = retry
+    finishStatus = "Экспорт приостановлен"
+    error = "Фильм не сохранён. " + paused.message + " Настройки сохранены. Можно повторить экспорт."
+    return true
+  }
+
+  func showLocalPreview(_ directory: URL) {
+    let page = directory.appendingPathComponent("AquaLens-Preview.html")
+    guard FileManager.default.isReadableFile(atPath: page.path) else {
+      presentError("Не удалось подготовить локальные пробы.")
+      return
+    }
+    finishStatus = "Локальные пробы AquaLens · Итоговый фильм не экспортирован"
+    colorReport = page
+    NSWorkspace.shared.open(page)
+  }
   private var pendingImport: DispatchWorkItem?
   @Published var colorLook = ColorLook(
     rawValue: UserDefaults.standard.string(forKey: "WholeLook") ?? "") ?? .reefVivid {
