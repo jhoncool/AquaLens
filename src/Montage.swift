@@ -76,9 +76,13 @@ struct ReelOptions: Codable, Equatable {
   var detailMix: DetailMix? = DetailMix()
 
   func previewGrade(_ cut: ReelProposal.Cut, result: Bool) -> Grade {
-    var value = cut.grade
+    previewGrade(cut.grade, habitat: cut.habitat, details: cut.detailMix, result: result)
+  }
+
+  func previewGrade(_ original: Grade, habitat: String?, details: DetailMix?, result: Bool) -> Grade {
+    var value = original
     if !grade { value.amount = 0 }
-    value.detailMix = result && grade && zones ? (cut.detailMix ?? detailMix) : nil
+    value.detailMix = result && grade && zones ? (details ?? detailMix) : nil
     if !result || !grade || !zones { value.colonies = nil }
     if !adaptive {
       if (value.detailMix != nil || value.colonies != nil),
@@ -88,7 +92,7 @@ struct ReelOptions: Codable, Equatable {
         value.curve = nil
       }
     }
-    value.reefLook = result && grade && zones && cut.habitat != "wreck" ? reefLook : nil
+    value.reefLook = result && grade && zones && habitat != "wreck" ? reefLook : nil
     value.vividFilm = value.reefLook == .reefVivid
     value.reefPower = value.reefLook == nil ? nil : reefPower
     value.faunaPower = value.reefLook == nil ? nil : subjectPower
@@ -117,16 +121,12 @@ struct ReelProposal: Codable {
     var conditions: [String]?
 
     var supportsTurtleLook: Bool {
-      focus == "single" && box.count == 4 && (actors?.count ?? 0) <= 1 && grade.amount > 0
+      WholeScene(self).canGradeTurtle
     }
 
     // The label suggests a control, never an automatic colour change.
     var showsTurtleLooks: Bool {
-      guard supportsTurtleLook else { return false }
-      let names = [title, subject ?? "", actors?.first?.name ?? ""]
-      return turtleLook != nil || names.contains {
-        $0.localizedCaseInsensitiveContains("черепах") || $0.localizedCaseInsensitiveContains("turtle")
-      }
+      WholeScene(self).showsTurtleLooks
     }
   }
   let summary, ending: String
@@ -165,7 +165,7 @@ struct StampPicker: View {
 
 struct ScenePreview: View {
   let shot: ReelProposal.Cut
-  func outline(_ box: [Double], _ color: Color) -> some View {
+  static func outline(_ box: [Double], _ color: Color) -> some View {
     GeometryReader { g in
       if box.count == 4 {
         Rectangle().stroke(color, lineWidth: 1.3)
@@ -181,11 +181,11 @@ struct ScenePreview: View {
     HStack(spacing: 10) {
       if let thumb = NSImage(data: shot.thumbnail) {
         Image(nsImage: thumb).resizable().frame(width: 96, height: 54)
-          .overlay { outline(shot.reef, .orange) }
+          .overlay { Self.outline(shot.reef, .orange) }
           .overlay {
-            outline(shot.box, aqua)
+            Self.outline(shot.box, aqua)
             ForEach(Array((shot.actors ?? []).dropFirst().enumerated()), id: \.offset) { _, actor in
-              outline(actor.box, .yellow)
+              Self.outline(actor.box, .yellow)
             }
           }
           .clipShape(RoundedRectangle(cornerRadius: 5))

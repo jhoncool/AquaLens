@@ -339,7 +339,7 @@ struct Grade: Equatable, Codable {
   var reefLook: ReefLook? = nil
   var reefPower: Double? = nil
   var faunaPower: Double? = nil
-  // Set by montage previews and exports. A standalone reef look stays local.
+  // Same vivid reef pass for both full recordings and edited clips.
   var vividFilm: Bool? = nil
   var amount: Double = 1
   var warmth: Double = 0

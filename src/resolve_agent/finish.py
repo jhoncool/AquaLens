@@ -102,7 +102,7 @@ def save_report(folder, job, info, verdict, directory):
         info['report'] = False
 
 
-def produce(folder, job):
+def compare(folder, job):
     """Only approved recipes, bounded to the shot count and prepared frames."""
     versions = 'ABCE' if any(c['mix'] for c in job['clips']) else 'AE'
     for index,k in enumerate(versions,1):
@@ -112,6 +112,11 @@ def produce(folder, job):
     report('Resolve · проверка выбранных слоёв')
     call(folder,[action('assemble','D'),action('proofs','D')],400+60*len(job['clips']))
     review.verify_choice(folder,job,verdict)
+    return verdict
+
+
+def produce(folder, job):
+    verdict = compare(folder, job)
     report('Resolve · экспорт одобренного монтажа')
     result = call(folder,[action('render','D',wait=True)],1950)
     if result[-1].get('JobStatus') != 'Complete':

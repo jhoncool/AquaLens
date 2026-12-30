@@ -34,81 +34,20 @@ private struct CameraOptions: Decodable {
   let cameraPath: CameraPath?
 }
 
-// Optional corrections around verified anchors in the full-length path.
-// AVFoundation can request frames out of order, so the result depends only on time.
-private struct FullMap: Decodable {
-  struct Window: Decodable {
-    let start, span: Double
-    let zones: ZoneGuide
-  }
-  let tracks: [Window]?
-  let wholeTuning: WholeTuning?
-}
-
-private final class FullColor: @unchecked Sendable {
-  struct Entry {
-    let start, end, duration: Double
-    let track: ZoneTrack
-
-    func weight(_ time: Double) -> Double {
-      guard time >= start, time < end else { return 0 }
-      let ramp = min(0.64, (end - start) * 0.45)
-      let up = start < 0.001 ? 1 : (time - start) / ramp
-      let down = duration - end < 0.001 ? 1 : (end - time) / ramp
-      let t = min(1, max(0, min(up, down)))
-      return t * t * (3 - 2 * t)
-    }
-  }
-
-  let entries: [Entry]
-
-  init(_ asset: AVAsset, _ grade: Grade, _ map: FullMap) throws {
-    let windows = map.tracks ?? []
-    guard windows.count <= 8 else { throw CocoaError(.fileReadCorruptFile) }
-    var items = [Entry]()
-    for window in windows {
-      let t = window.start, end = t + window.span
-      guard t >= 0, window.span > 0, window.span <= 12.001,
-        end <= asset.duration.seconds + 0.01, (t...end).contains(window.zones.center)
-      else { throw CocoaError(.fileReadCorruptFile) }
-      if let track = autoreleasepool(invoking: {
-        ZoneTrack(asset, t, window.span, grade, window.zones)
-      }) {
-        items.append(Entry(start: t, end: end, duration: asset.duration.seconds, track: track))
-      }
-    }
-    entries = items
-  }
-
-  func render(_ image: CIImage, _ time: Double) -> CIImage {
-    let active = entries.compactMap { entry -> (Entry, Double)? in
-      let weight = entry.weight(time)
-      return weight > 0 ? (entry, weight) : nil
-    }
-    if active.isEmpty { return image }
-    var result = image
-    var total = max(0.0, 1.0 - active.reduce(0.0) { $0 + $1.1 })
-    for (entry, weight) in active {
-      // A dissolve between independent corrections, always from the same base.
-      let candidate = entry.track.apply(image, time)
-      let fraction = weight / (total + weight)
-      result =
-        fraction >= 1
-        ? candidate
-        : result.applyingFilter(
-          "CIDissolveTransition",
-          parameters: [kCIInputTargetImageKey: candidate, kCIInputTimeKey: fraction])
-      total += weight
-    }
-    return result.cropped(to: image.extent)
-  }
-}
-
 @main struct Trim {
   static func main() throws {
     let args = CommandLine.arguments
     if args.count == 3 && args[1] == "--proof" {
       try Proof.render(in: URL(fileURLWithPath: args[2], isDirectory: true))
+      return
+    }
+    if args.count == 4 && args[1] == "--full-proofs" {
+      let asset = AVURLAsset(url: URL(fileURLWithPath: args[2]))
+      let data = FileHandle.standardInput.readDataToEndOfFile()
+      let (local, map) = try fullColor(asset, data)
+      guard let input = asset.tracks(withMediaType: .video).first else { exit(2) }
+      try local.proofs(URL(fileURLWithPath: args[3], isDirectory: true), times: map.reviewTimes ?? [],
+                       clock: timestamps(asset, input), trackID: input.trackID)
       return
     }
     if args.count == 5 && args[1] == "--full" {
@@ -150,22 +89,20 @@ private final class FullColor: @unchecked Sendable {
     if session.status != .completed { exit(1) }
   }
 
+  private static func fullColor(_ asset: AVAsset, _ data: Data) throws -> (FullColor, FullMap) {
+    let grade = try JSONDecoder().decode(Grade.self, from: data)
+    let map = try JSONDecoder().decode(FullMap.self, from: data)
+    return (try FullColor(asset, grade, map), map)
+  }
+
   // Один непрерывный экспорт по временным меткам исходной видеодорожки.
   private static func fullVideo(_ path: String, _ dest: String, hevc: Bool) throws {
     let asset = AVURLAsset(url: URL(fileURLWithPath: path))
     let data = FileHandle.standardInput.readDataToEndOfFile()
-    var correction = try JSONDecoder().decode(Grade.self, from: data)
-    let map = try JSONDecoder().decode(FullMap.self, from: data)
-    if let tuning = map.wholeTuning {
-      guard tuning.valid else { throw CocoaError(.fileReadCorruptFile) }
-      correction = tuning.apply(to: correction)
-    }
-    correction.stamp = nil
+    let (local, _) = try fullColor(asset, data)
     let url = URL(fileURLWithPath: dest)
-    guard Engine.shared.canRender(correction), let input = asset.tracks(withMediaType: .video).first
-    else { exit(2) }
-    let local = try FullColor(asset, correction, map)
-    let session = try exportSession(asset, correction, url, hevc: hevc, local: local.render)
+    guard let input = asset.tracks(withMediaType: .video).first else { exit(2) }
+    let session = try exportSession(asset, Grade(amount: 0), url, hevc: hevc, local: local.render)
     guard let composition = session.videoComposition?.mutableCopy() as? AVMutableVideoComposition
     else { exit(2) }
     composition.sourceTrackIDForFrameTiming = input.trackID

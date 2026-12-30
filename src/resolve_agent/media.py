@@ -104,8 +104,8 @@ def detail_focus(clip, frames):
     return [i,x,y,x+480,y+270]
 
 
-def normalize(src, target, vf, audio=None, af=None):
-    args = FF + ["-i", src]
+def normalize(src, target, vf, audio=None, af=None, *, input_options=()):
+    args = FF + [*input_options, "-i", src]
     if audio is not None:
         args += ["-f", "lavfi", "-i", "anullsrc=r=48000:cl=stereo",
                  "-map", "0:v:0", "-map", audio, "-af", af,

@@ -64,7 +64,13 @@ def movie_link(info):
 def summary(info, choices):
     """Show the actual route and the decisions, even after a partial Resolve run."""
     description = ''
-    if info['engine'] == 'Resolve':
+    if info.get('mode') == 'whole':
+        description = ('Пробы подготовлены в DaVinci Resolve.' if info.get('proofEngine') == 'Resolve'
+                       else ('Пробы подготовлены в AquaLens. '+explanation(info)).strip())
+        description += ' AquaLens применила выбранный цвет к исходным кадрам и сохранила запись целиком.'
+        if info.get('reverted'):
+            description += ' После сверки MP4 восстановлена основная коррекция.'
+    elif info['engine'] == 'Resolve':
         description = ('DaVinci Resolve собрал один фильм. Вариант A сохраняет цвет AquaLens. '
                        'Варианты B, C и E используют обработку Resolve.')
     elif info.get('mixer') == 'local':
@@ -142,13 +148,16 @@ def section(folder, job, info, verdict, i, offset):
                   key=lambda j:abs(2*times[j]-clip['frames']))
     at = times[pos]
     cut = info['cuts'][i]
+    if 'times' in clip:
+        at = round((clip['times'][pos] - cut['start'])*FPS)
+        offset = round(cut['start']*FPS)
     source = escape(info['sources'][cut['source']])
     panels = []
     for k,name in TITLES.items():
         if k in ('B','C') and not clip['mix']:
             continue
         if k == 'raw':
-            image = original(folder,job,i,at)
+            image = original(folder,job,i,times[pos])
             caption = 'Исходные цвета с тем же кадрированием, что в фильме.'
         else:
             image = proof(folder,k,i,pos)
@@ -184,13 +193,16 @@ def section(folder, job, info, verdict, i, offset):
 def write(folder, job, info, verdict, directory):
     """A read-only HTML file with embedded proofs, no scripts or remote assets."""
     target = Path(directory)/NAME
-    engine = 'DaVinci Resolve' if info['engine']=='Resolve' else 'AquaLens'
-    seconds = f"{info['frames']/FPS:.1f}".replace('.',',')
+    engine = 'DaVinci Resolve' if info.get('proofEngine',info['engine'])=='Resolve' else 'AquaLens'
+    whole = info.get('mode') == 'whole'
+    mode = 'Только цвет' if whole else 'Автомонтаж'
+    duration = info['duration'] if whole else info['frames']/FPS
+    seconds = f"{duration:.1f}".replace('.',',')
     header = f"""<!doctype html><html lang="ru"><meta charset="utf-8">
 <meta name="viewport" content="width=device-width,initial-scale=1">
 <meta http-equiv="Content-Security-Policy" content="default-src 'none'; img-src data:; style-src 'unsafe-inline'">
 <title>Цвет фильма · AquaLens</title><style>{STYLE}</style><main><header>
-<div class="line"><div class="brand">Автомонтаж &nbsp; / &nbsp; {engine}</div>
+<div class="line"><div class="brand">{mode} &nbsp; / &nbsp; {engine}</div>
 <a href="{movie_link(info)}">Открыть фильм · {seconds} с ↗</a></div>
 <h1>Как выбран цвет</h1>
 {summary(info, verdict['choices'])}

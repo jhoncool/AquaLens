@@ -179,15 +179,21 @@ def draft(inputs, session, plan, trim, folder):
     return rows, fingerprints
 
 
+def color_actions(shot):
+    """These two decisions never affect the source clock or shot selection."""
+    actions = []
+    if shot['grade']['amount'] > .22:
+        actions.append('soften')
+    if shot['actors'] or shot.get('layers'):
+        actions.append('reduce')
+    return actions
+
+
 def review_actions(shots, stats, fingerprints):
     allowed, trims = {}, {}
     for i, s in enumerate(shots, 1):
         trims[i], _ = edges(s, stats[s['source']]['_points'], critic=True)
-        actions = list(trims[i])
-        if s['grade']['amount'] > .22:
-            actions.append('soften')
-        if s['actors'] or s.get('layers'):
-            actions.append('reduce')
+        actions = list(trims[i]) + color_actions(s)
         only_view = sum(other['source'] == s['source'] for other in shots) == 1
         if 1 < i < len(shots) and not only_view and not s.get('lead') and s['event'] not in (
                 'Кормление', 'Взаимодействие', 'Появление', 'Преследование', 'Поворот'):
@@ -213,6 +219,40 @@ def soften_grade(grade):
         grade['amount'] *= .84
 
 
+def apply_color_action(shot, action):
+    if action == 'soften':
+        soften_grade(shot['grade'])
+    if action == 'reduce':
+        for actor in shot['actors']:
+            actor['strength'] *= .76
+        for layer in shot.get('layers', []):
+            if layer['part'] != 'protect':
+                layer['strength'] *= .70
+
+
+def critique_colors(inputs, session, shots, trim):
+    """Inspect graded source frames. Only newly analysed shots enter this pass."""
+    allowed = {i:['keep', *color_actions(s)] for i,s in enumerate(shots, 1)}
+    if not any(len(a) > 1 for a in allowed.values()):
+        return
+    session.begin(5)
+    session.progress('Проверка цвета и масок в движении')
+    jobs, rows, data = [], [], []
+    for i, shot in enumerate(shots, 1):
+        times = sample_times(shot, [.05, .2, .35, .5, .65, .8, .95])
+        grade = export_grade(shot, session.options)
+        jobs.append(job(inputs, shot, times, [grade], session.options))
+        data.append(dict(id=i, allowed=allowed[i], title=shot['title']))
+    with render_proofs(trim, jobs) as frame:
+        for i, item in enumerate(jobs):
+            pictures = [frame(i,j) for j in range(len(item['times']))]
+            rows.append((f'Shot {i+1}', pictures))
+    fixes, _ = review_batches(session, rows, data, 'fixes', allowed, wholeVideo=True)
+    for i, shot in enumerate(shots, 1):
+        apply_color_action(shot, fixes.get(i, {}).get('action', 'keep'))
+    session.finish('Проверены цвет и выделение героев.')
+
+
 def critique(inputs, session, plan, stats, trim):
     session.begin(5)
     session.progress('Черновой фильм с цветом и масками')
@@ -230,14 +270,7 @@ def critique(inputs, session, plan, stats, trim):
                'head': 'подрезано начало', 'tail': 'подрезан конец'}
     for i, s in enumerate(shots, 1):
         action = fixes.get(i, {}).get('action', 'keep')
-        if action == 'soften':
-            soften_grade(s['grade'])
-        if action == 'reduce':
-            for a in s['actors']:
-                a['strength'] *= .76
-            for layer in s.get('layers', []):
-                if layer['part'] != 'protect':
-                    layer['strength'] *= .70
+        apply_color_action(s, action)
         if action in ('head', 'tail'):
             tighten(s, trims[i][action])
         if action != 'keep':

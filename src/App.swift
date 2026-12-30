@@ -87,7 +87,7 @@ struct Home: View {
   @ObservedObject var s: Studio
 
   private var resolveHelp: String {
-    "Действует и при нажатии «Автомонтаж», и при добавлении видео. Resolve может ненадолго выйти на передний план. Если запуск выключен, доступно только готовое фоновое подключение. Без связи фильм соберёт AquaLens."
+    "Действует для автомонтажа и сравнения проб в режиме «Только цвет». Resolve может ненадолго выйти на передний план. Если запуск выключен, доступно только готовое фоновое подключение. Без связи фильм соберёт AquaLens."
   }
 
   private var header: some View {
@@ -342,8 +342,14 @@ struct Home: View {
         studio.lengthText = String(value.dropFirst("--seconds=".count))
       }
       let files = args.filter { !$0.hasPrefix("--") }.map { URL(fileURLWithPath: $0) }
-      if files.isEmpty { studio.presentError("Нет видео для монтажа.") }
-      else { studio.openFiles(files) }
+      if files.isEmpty { studio.presentError("Нет видео для обработки.") }
+      else if args.contains("--only-color") {
+        studio.appendSources(files)
+        guard studio.error == nil, !studio.reelFiles.isEmpty else { return }
+        do {
+          studio.correctBatch(in: try AutoEdition.destination().deletingLastPathComponent())
+        } catch { studio.presentError(error.localizedDescription) }
+      } else { studio.openFiles(files) }
       return
     }
     let menu = NSMenu()

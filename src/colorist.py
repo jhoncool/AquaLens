@@ -131,17 +131,23 @@ def choose(shot, decision, anchors, patches=()):
     # inspection on the corrected frame. The optional ID has no invented box.
     inspect = shot.pop('_inspect', False)
     if inspect and not shot['actors']:
-        for note in array(decision.get('actors')):
-            if not isinstance(note, dict) or integer(note.get('index'), 1, 1, 0) != 1:
+        whole = shot.get('_whole', False)
+        for note in sorted((n for n in array(decision.get('actors')) if isinstance(n, dict)),
+                           key=lambda n: integer(n.get('index'), 1, 3, 0)):
+            if integer(note.get('index'), 1, 3 if whole else 1, 0) != len(shot['actors'])+1:
                 continue
             rect = box(note.get('box'))
             confidence = integer(note.get('confidence'), 82, 100, 0)
             if (note.get('visible') is True and rect and confidence
-                    and .004 < (rect[2]-rect[0])*(rect[3]-rect[1]) < .78):
+                    and .004 < (rect[2]-rect[0])*(rect[3]-rect[1]) < (.94 if whole else .78)):
                 name = caption(note.get('name'), 'Крупный план', 42)
-                shot.update(actors=[dict(name=name, box=rect)], focus='single',
-                            title=name, subject=name, confidence=confidence)
-            break
+                shot['actors'].append(dict(name=name, box=rect))
+                if len(shot['actors']) == 1:
+                    group = whole and decision.get('school') is True
+                    shot.update(focus='school' if group else 'single', title=name,
+                                subject=name, confidence=confidence)
+            if not whole or shot['focus'] == 'school':
+                break
     for note in array(decision.get('actors')):
         if not isinstance(note, dict):
             continue
@@ -200,6 +206,11 @@ def choose(shot, decision, anchors, patches=()):
     shot['actors'] = distinct
     shot['box'] = distinct[0]['box'] if distinct else []
     shot['accent'] = distinct[0]['accent'] if distinct else 'neutral'
+    if (shot.get('_whole') and shot['focus'] == 'single' and len(distinct) == 1
+            and len(seen) == 1 and verified and shot.get('confidence', 0) >= 85
+            and str(decision.get('noun', '')).strip().lower() in ('черепаха', 'turtle')
+            and decision.get('turtleView') in ('seabed', 'shell')):
+        shot['turtleLook'] = decision['turtleView']
     apply_keys(shot, decision, patches, {i:n for n, i in enumerate(indices, 1)})
     light = shot['grade'].get('light', {})
     label = choice(decision.get('choice'), LOOKS, 'C')
@@ -276,7 +287,10 @@ def review_colors(session, data, rows, maps, total):
         last = review_colors(session, data[mid:], rows, maps, total)
         return (first or {}) | (last or {})
 
-    return session.review(dict(shots=data), boards, lambda d: decisions(d, ids),
+    request = dict(shots=data)
+    if session.options.get('whole'):
+        request['wholeVideo'] = True
+    return session.review(request, boards, lambda d: decisions(d, ids),
                           ids[0], ids[-1], total, subdivide=split if len(ids) > 4 else None,
                           coverage=len)
 

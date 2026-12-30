@@ -159,6 +159,15 @@ import Foundation
     ]
     let bounds = cut.layers![0].searchArea(in: cut)
     precondition(bounds.count == 4)
+    precondition(cut.layers![0].searchArea(in: WholeScene(cut)) == bounds)
+    var tinted = secondary
+    for name in Actor.palettes {
+      tinted.choosePalette(name)
+      precondition(tinted.palette == name && tinted.confidence == 100)
+      precondition(tinted.strength == secondary.strength)
+      precondition(tinted.accent == (["amber","olive","red"].contains(name)
+        ? "warm" : ["blue","teal","violet"].contains(name) ? "cool" : "neutral"))
+    }
     for (a, b) in zip(bounds, [0.6195, 0.3525, 0.743, 0.5975]) {
       precondition(abs(a - b) < 1e-6)
     }
@@ -223,6 +232,37 @@ import Foundation
     try JSONEncoder().encode(selected).write(to: url)
     let loaded = try SavedPlan.read(url)
     precondition(loaded.proposal.shots.map(\.turtleLook) == [.seabed, .shell, nil])
+    let colour = Studio()
+    colour.restore(loaded, files)
+    let full = colour.wholeSettings(for: files[1], target: url)
+    precondition(full.analysis && full.review && full.zones && full.adaptive)
+    precondition(full.launchResolve == colour.launchResolve)
+    precondition(full.scenes.map(\.turtleLook) == [.seabed, .shell, nil])
+    precondition(full.scenes[0].grade?.colonies == [selection])
+    let preview = colour.wholePreviewGrade(full.scenes[0], base: .free, colonies: [], details: true)
+    let reference = ReelOptions().previewGrade(loaded.proposal.shots[0], result: true)
+    precondition(preview == reference)
+    precondition(full.scenes[1].guide(full.tuning, reefLook: .reefVivid).reefPower == 0)
+    precondition(colour.scenes(for: files[0]).scenes.isEmpty)
+    // Whole-video settings may not contain paths to other sources, thumbnails or the brief.
+    let payload = String(decoding: try JSONEncoder().encode(full), as: UTF8.self)
+    precondition(!payload.contains(files[0].path) && !payload.contains("thumbnail")
+      && !payload.contains("prompt") && payload.contains("turtleLook"))
+    let marked = WholeScene(at: 7.5, box: [0.2,0.15,0.8,0.9], duration: 42, cuts: [3,7,10])
+    precondition(marked.start == 7 && marked.end == 10 && marked.canGradeTurtle)
+    var hidden = marked
+    hidden.actors?[0].strength = 0
+    precondition(hidden.guide(full.tuning, reefLook: .reefVivid).turtleLook == nil)
+    let marks = SourceScenes(version: SourceVersion(files[0]), scenes: [marked])
+    precondition(marks.index(at: 7.5) == 0 && marks.index(at: 10) == nil && marks.index(at: 6) == nil)
+    colour.colourScenes[files[0]] = marks
+    precondition(colour.scenes(for: files[0]).scenes.first?.turtleLook == .shell)
+    colour.reelFiles = [files[1]]
+    precondition(colour.colourScenes[files[0]] == nil)
+    let hard = FullMap.Window(start: 1, span: 6, zones: nil, hardStart: true, hardEnd: true)
+    precondition(hard.weight(1, duration: 9) == 1 && hard.weight(7, duration: 9) == 0)
+    let soft = FullMap.Window(start: 1, span: 6, zones: nil)
+    precondition(soft.weight(1, duration: 9) == 0 && soft.weight(4, duration: 9) == 1)
     turtles.shots[0].actors = [primary, secondary]
     let ambiguous = try SavedPlan(files: files, options: options, proposal: turtles)
     try JSONEncoder().encode(ambiguous).write(to: url)

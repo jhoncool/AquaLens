@@ -279,6 +279,11 @@ def verify_export(folder, job, choices, movie):
     data = subprocess.check_output(FF+['-xerror','-i',movie,'-map','0:v:0','-vf',vf,
         '-fps_mode','vfr','-an','-f','rawvideo','-'],timeout=360)
     frames = np.frombuffer(data,np.uint8).reshape(len(samples),h,w,3)
+    return verify_samples(folder, frames, samples)
+
+
+def verify_samples(folder, frames, samples):
+    """Use the same tolerances for edit frames and full-length source times."""
     errors = []
     for frame,(_,key,i,j) in zip(frames,samples,strict=True):
         delta = np.abs(frame/255. - small(proof(folder,key,i,j)))

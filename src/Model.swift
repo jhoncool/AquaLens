@@ -141,6 +141,11 @@ struct ResolveCheck: Decodable {
       }
     }
   }
+  @Published var wholeAdaptive = true
+  @Published var wholeZones = true
+  @Published var wholeAnalysis = true
+  @Published var wholeReview = true
+  @Published var colourScenes: [URL: SourceScenes] = [:]
   @Published var editingColor = false
   @Published var colourSelections: [URL: SourceColonies] = [:]
 
@@ -190,6 +195,7 @@ struct ResolveCheck: Decodable {
     didSet {
       if oldValue != reelFiles {
         discardPlan()
+        colourScenes = colourScenes.filter { reelFiles.contains($0.key) }
         colourSelections = colourSelections.filter { reelFiles.contains($0.key) }
         outputs = []
       }

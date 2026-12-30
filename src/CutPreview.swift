@@ -133,9 +133,12 @@ struct PreviewSelection: Identifiable {
 // Read-only view of the colors used to find details at the anchor.
 // A box is the search area. The exported mask also depends on color and motion.
 struct LayerGuide: View {
-  let cut: ReelProposal.Cut
+  let cut: WholeScene
   let parts: [ColorPart]
   @Binding var selected: Int
+  var thumbnail: Data? = nil
+  var source: URL? = nil
+  @ViewState private var anchor: NSImage?
 
   private func name(_ key: ColorPart) -> String {
     switch key.part {
@@ -183,14 +186,15 @@ struct LayerGuide: View {
   var body: some View {
     VStack(alignment: .leading, spacing: 10) {
       Text("Цветовые слои").font(.headline)
-      if let image = NSImage(data: cut.thumbnail), parts.indices.contains(selected) {
+      if let image = anchor ?? thumbnail.flatMap({ NSImage(data: $0) }), parts.indices.contains(selected) {
         let key = parts[selected]
-        Image(nsImage: image).resizable().frame(width: 352, height: 198)
+        Image(nsImage: image).resizable().aspectRatio(contentMode: .fit)
           .overlay {
-            ScenePreview(shot: cut).outline(
+            ScenePreview.outline(
               key.searchArea(in: cut), key.owner == 0 ? .orange : aqua)
           }
           .clipShape(RoundedRectangle(cornerRadius: 6))
+          .frame(width: 352, height: 198)
           .accessibilityLabel("Область поиска · \(owner(key)) · \(name(key))")
       }
       Text(
@@ -204,11 +208,26 @@ struct LayerGuide: View {
         ScrollView { entries }.frame(height: 192)
       }
     }.frame(width: 352).padding(16)
+      .task(id: cut.center) {
+        guard let source else { return }
+        anchor = nil
+        let time = cut.center
+        let frame = await Task.detached(priority: .userInitiated) {
+          try? Engine.shared.frame(AVURLAsset(url: source), at: time, grade: nil, width: 704)
+        }.value
+        if let frame, !Task.isCancelled {
+          anchor = NSImage(cgImage: frame, size: .zero)
+        }
+      }
   }
 }
 
 extension ColorPart {
   func searchArea(in cut: ReelProposal.Cut) -> [Double] {
+    searchArea(in: WholeScene(cut))
+  }
+
+  func searchArea(in cut: WholeScene) -> [Double] {
     let parent: [Double]
     if owner == 0 {
       parent = cut.reef
@@ -255,12 +274,7 @@ struct CutPreview: View {
       set: { value in
         guard actors.indices.contains(video.selectedActor) else { return }
         var cast = actors
-        cast[video.selectedActor].palette = value
-        cast[video.selectedActor].accent =
-          ["amber", "olive", "red"].contains(value)
-          ? "warm"
-          : ["teal", "blue", "violet"].contains(value) ? "cool" : "neutral"
-        cast[video.selectedActor].confidence = 100
+        cast[video.selectedActor].choosePalette(value)
         s.proposal?.shots[index].actors = cast
         s.proposal?.shots[index].accent = cast[0].accent
       })
@@ -327,7 +341,8 @@ struct CutPreview: View {
           }
           .help("Посмотреть пробы цвета и области поиска на кадре")
           .popover(isPresented: $video.showLayers) {
-            LayerGuide(cut: cut, parts: parts, selected: $video.selectedPart)
+            LayerGuide(cut: WholeScene(cut), parts: parts, selected: $video.selectedPart,
+                       thumbnail: cut.thumbnail)
           }
         }
         Picker("Цвет", selection: $video.mode) {

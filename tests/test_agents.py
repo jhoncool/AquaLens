@@ -164,6 +164,7 @@ class FullVideoTests(unittest.TestCase):
             zones.assert_not_called()
             grade = json.loads(render.call_args.kwargs["input"])
             self.assertEqual(grade.pop("reefLook"), look or "reefVivid")
+            self.assertEqual(grade.pop("vividFilm"), look != "reefSoft")
             self.assertNotIn("tracks", grade)
             self.assertGreater(grade["light"]["blue"], .15)
             self.assertEqual([k["at"] for k in grade["curve"]], [0., 1.])

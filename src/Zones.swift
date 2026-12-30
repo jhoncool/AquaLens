@@ -14,6 +14,15 @@ struct Actor: Codable, Equatable {
   var strength: Double
 
   static let palettes = ["natural", "silver", "amber", "olive", "red", "blue", "teal", "violet"]
+
+  mutating func choosePalette(_ value: String) {
+    guard Self.palettes.contains(value) else { return }
+    palette = value
+    accent = ["amber", "olive", "red"].contains(value)
+      ? "warm" : ["teal", "blue", "violet"].contains(value) ? "cool" : "neutral"
+    confidence = 100
+  }
+
   var tint: CIVector {
     let weight = Double(confidence) / 100
     func hue(_ r: Double, _ g: Double, _ b: Double, _ saturation: Double = 1) -> CIVector {
